@@ -69,8 +69,12 @@ class SoloLatinoProvider : MainAPI() {
     )
 
     override val mainPage = mainPageOf(
-        "peliculas" to "Peliculas",
-        "series" to "Series",
+        "peliculas" to "Películas Recientes",
+        "series" to "Series Recientes",
+        "red/netflix" to "Netflix",
+        "red/disney" to "DisneyPlus",
+        "red/hbo-max" to "HBO Max",
+        "red/apple-tv" to "Apple TV",
         "animes" to "Animes",
         "doramas" to "Doramas",
     )
