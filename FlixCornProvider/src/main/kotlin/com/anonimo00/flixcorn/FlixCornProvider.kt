@@ -24,6 +24,7 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -257,31 +258,62 @@ class FlixCornProvider : MainAPI() {
     /** El servidor Vidara pide el m3u8 a su API, que lo devuelve en claro. */
     private suspend fun vidaraStream(fileCode: String, embedUrl: String): String? {
         val body = """{"filecode":"$fileCode","device":"web","codecs":[]}"""
-        val response = try {
-            app.post(
-                "https://vidaraa.cc/api/stream",
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "Referer" to embedUrl,
-                ),
-                data = null,
-                json = JsonAsString(body),
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(name, "No se pudo pedir la api de vidara para $embedUrl: ${e.message}")
-            null
-        } ?: return null
-        val json = runCatching { org.json.JSONObject(response.text) }.getOrElse {
-            Log.w(name, "La api de vidara devolvio un JSON no valido: ${it.message}")
-            null
-        } ?: return null
-        val streaming = json.optString("streaming_url").takeIf { it.isNotBlank() }
-        if (streaming == null) {
-            Log.w(name, "La api de vidara no devolvio streaming_url para $embedUrl")
+
+        // Vidara publica un espejo (`MIRROR`) en la pagina del reproductor. La
+        // API se llama en ese espejo: el dominio principal empieza a
+        // responder 429 cuando se hacen varias consultas seguidas.
+        val page = runCatching {
+            app.get(embedUrl, headers = mapOf("Referer" to embedUrl)).text
+        }.getOrNull().orEmpty()
+        val mirror = VIDARA_MIRROR_REGEX.find(page)?.groupValues?.get(1)
+        val apiOrigins = buildList {
+            mirror?.let { add(it.substringBefore("/e/").trimEnd('/')) }
+            add(embedUrl.substringBefore("/e/").trimEnd('/'))
+            add("https://vidaraa.cc")
+        }.filter { it.startsWith("http") }.distinct()
+
+        for (apiOrigin in apiOrigins) {
+            // La api limita las peticiones y responde 429 cuando hay demasiado
+            // trafico: se espera y se reintenta antes de probar otro espejo.
+            for (attempt in 1..3) {
+                try {
+                    val response = app.post(
+                        "$apiOrigin/api/stream",
+                        headers = mapOf(
+                            "Content-Type" to "application/json",
+                            "Referer" to embedUrl,
+                            "Origin" to apiOrigin,
+                        ),
+                        data = null,
+                        json = JsonAsString(body),
+                    )
+                    if (response.code == 429 && attempt < 3) {
+                        Log.w(name, "La api de vidara ($apiOrigin) limita las peticiones; se reintenta")
+                        delay(3000L * attempt)
+                        continue
+                    }
+                    val json = runCatching { org.json.JSONObject(response.text) }.getOrNull()
+                    val streaming = json?.optString("streaming_url")?.takeIf { it.isNotBlank() }
+                    if (streaming != null) return streaming
+                    Log.w(
+                        name,
+                        "La api de vidara ($apiOrigin) no devolvio streaming_url (HTTP ${response.code})",
+                    )
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(name, "No se pudo pedir la api de vidara ($apiOrigin): ${e.message}")
+                    break
+                }
+            }
         }
-        return streaming
+        Log.w(name, "No se pudo resolver el servidor de vidara: $embedUrl")
+        return null
+    }
+
+    companion object {
+        private val VIDARA_MIRROR_REGEX = Regex("""var\s+MIRROR\s*=\s*['"]([^'"]+)['"]""")
     }
 }
 

@@ -2,7 +2,7 @@
 
 import android.util.Log
 import com.anonimo00.shared.SearchHelper
-import com.anonimo00.shared.VimeosBridge
+import com.anonimo00.shared.Vimeos
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -46,7 +46,9 @@ class SeriesLanProvider : MainAPI() {
     override var name = "SeriesLan"
     override var lang = "es"
     override val hasMainPage = true
-    override val hasChromecastSupport = true
+    // Las playlists actuales de vimeos exigen la cabecera `X-XVS-Playback`;
+    // Chromecast no reenvia las cabeceras del extractor.
+    override val hasChromecastSupport = false
     override val hasDownloadSupport = true
     /** La busqueda es una sola peticion: sirve para la busqueda rapida de la app. */
     override val hasQuickSearch = true
@@ -212,7 +214,14 @@ class SeriesLanProvider : MainAPI() {
                 // La API devuelve rutas relativas: se guardan absolutas porque
                 // el par (url, player) no pasa por fixUrl().
                 val absolute = if (path.startsWith("http")) path else "$mainUrl$path"
-                episodes += newEpisode<Pair<String, String>>(Pair(absolute, player)) {
+                // Se guarda un JSON explicito: CloudStream entrega `data` como
+                // texto a loadLinks y un Pair tendria una representacion
+                // distinta segun la version de Kotlin.
+                val episodeData = JSONObject()
+                    .put("first", absolute)
+                    .put("second", player)
+                    .toString()
+                episodes += newEpisode(episodeData) {
                     this.name = episode.optString("title").ifBlank { "Episodio ${episode.optInt("episode")}" }
                     this.season = episode.optInt("season", season)
                     this.episode = episode.optInt("episode")
@@ -259,7 +268,7 @@ class SeriesLanProvider : MainAPI() {
         }
 
         val media = try {
-            VimeosBridge.resolve(embed, playerUrl)
+            Vimeos.resolve(embed, playerUrl)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -280,6 +289,12 @@ class SeriesLanProvider : MainAPI() {
         linkCallback.invoke(
             newExtractorLink("Server", "Server", media.m3u8, ExtractorLinkType.M3U8) {
                 this.referer = "https://vimeos.net/"
+                this.headers = buildMap {
+                    put("User-Agent", Vimeos.DESKTOP_USER_AGENT)
+                    media.playbackCredential?.let { credential ->
+                        put("X-XVS-Playback", credential)
+                    }
+                }
             }
         )
         for ((language, subtitle) in media.subtitles) {

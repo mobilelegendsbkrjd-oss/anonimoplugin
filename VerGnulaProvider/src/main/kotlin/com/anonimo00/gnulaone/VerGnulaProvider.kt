@@ -1,6 +1,7 @@
 ﻿package com.anonimo00.gnulaone
 
 import android.util.Log
+import com.anonimo00.shared.PackedPlayer
 import com.anonimo00.shared.SearchHelper
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -18,9 +19,12 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.nicehttp.JsonAsString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.jsoup.nodes.Element
 
@@ -210,24 +214,144 @@ class VerGnulaProvider : MainAPI() {
                 continue
             }
 
+            // El servidor de vidara lo resuelve el propio proveedor: su API
+            // publica el m3u8 en claro, pero el dominio principal responde 429
+            // cuando se hacen varias consultas seguidas.
+            if (embed.contains("vidara")) {
+                val fileCode = embed.substringAfterLast("/e/").substringBefore("?")
+                val playlist = vidaraStream(fileCode, embed)
+                if (playlist == null) {
+                    Log.w(name, "No se pudo resolver el servidor de vidara: $embed")
+                    continue
+                }
+                linkCallback.invoke(
+                    newExtractorLink(name, name, playlist, ExtractorLinkType.M3U8) {
+                        this.referer = embed
+                    }
+                )
+                continue
+            }
+
             // loadExtractor devuelve false cuando ningun extractor sabe
-            // resolver esa url.
+            // resolver esa url. Tambien se cuenta lo entregado: un extractor
+            // puede casar con la url y no pasar ningun enlace a la app.
+            var delivered = 0
+            val serverCallback: (ExtractorLink) -> Unit = { link ->
+                delivered++
+                linkCallback(link)
+            }
             val loaded = try {
-                loadExtractor(embed, data, subtitleCallback, linkCallback)
+                loadExtractor(embed, data, subtitleCallback, serverCallback)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(name, "Fallo al resolver el reproductor $embed: ${e.message}")
                 false
             }
-            if (!loaded) {
+            if (!loaded || delivered == 0) {
                 Log.w(name, "Ningun extractor pudo resolver el reproductor $embed ($name)")
+                // Los mirrors rotados no estan en la lista de extractores de
+                // CloudStream, pero publican su playlist empaquetada.
+                packedLinks(name, embed, data, serverCallback)
             }
         }
         if (emitted == 0) {
             Log.w(name, "No se obtuvo ningun enlace para $data")
         }
         return emitted > 0
+    }
+
+    /** El servidor Vidara pide el m3u8 a su API, que lo devuelve en claro. */
+    private suspend fun vidaraStream(fileCode: String, embedUrl: String): String? {
+        val body = """{"filecode":"$fileCode","device":"web","codecs":[]}"""
+        val page = runCatching {
+            app.get(embedUrl, headers = mapOf("Referer" to embedUrl)).text
+        }.getOrNull().orEmpty()
+        val mirror = VIDARA_MIRROR_REGEX.find(page)?.groupValues?.get(1)
+        val apiOrigins = buildList {
+            mirror?.let { add(it.substringBefore("/e/").trimEnd('/')) }
+            add(embedUrl.substringBefore("/e/").trimEnd('/'))
+            add("https://vidaraa.cc")
+        }.filter { it.startsWith("http") }.distinct()
+
+        for (apiOrigin in apiOrigins) {
+            // La api limita las peticiones y responde 429 cuando hay demasiado
+            // trafico: se espera y se reintenta antes de probar otro espejo.
+            for (attempt in 1..3) {
+                try {
+                    val response = app.post(
+                        "$apiOrigin/api/stream",
+                        headers = mapOf(
+                            "Content-Type" to "application/json",
+                            "Referer" to embedUrl,
+                            "Origin" to apiOrigin,
+                        ),
+                        data = null,
+                        json = JsonAsString(body),
+                    )
+                    if (response.code == 429 && attempt < 3) {
+                        Log.w(name, "La api de vidara ($apiOrigin) limita las peticiones; se reintenta")
+                        delay(3000L * attempt)
+                        continue
+                    }
+                    val json = runCatching { org.json.JSONObject(response.text) }.getOrNull()
+                    val streaming = json?.optString("streaming_url")?.takeIf { it.isNotBlank() }
+                    if (streaming != null) return streaming
+                    Log.w(
+                        name,
+                        "La api de vidara ($apiOrigin) no devolvio streaming_url (HTTP ${response.code})",
+                    )
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(name, "No se pudo pedir la api de vidara ($apiOrigin): ${e.message}")
+                    break
+                }
+            }
+        }
+        Log.w(name, "No se pudo resolver el servidor de vidara: $embedUrl")
+        return null
+    }
+
+    /**
+     * Resuelve un reproductor que publica su playlist empaquetada.
+     *
+     * Los mirrors de StreamWish y de la familia VidHide no estan en la lista
+     * de extractores de CloudStream, pero su JavaScript publica la playlist.
+     */
+    private suspend fun packedLinks(
+        serverName: String,
+        url: String,
+        source: String,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val sources = try {
+            PackedPlayer.resolve(url, source)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(name, "No se pudo leer el reproductor empaquetado $url: ${e.message}")
+            return false
+        }
+        var delivered = false
+        for (packed in sources) {
+            val clean = packed.url.substringBefore('?').lowercase()
+            if (!clean.endsWith(".m3u8") && !clean.contains("/m3u8/")) continue
+            callback(
+                newExtractorLink(serverName, serverName, packed.url, ExtractorLinkType.M3U8) {
+                    this.referer = packed.referer
+                    this.headers = mapOf("User-Agent" to PackedPlayer.DESKTOP_USER_AGENT)
+                },
+            )
+            delivered = true
+        }
+        if (!delivered) Log.w(name, "El reproductor $url no publico ninguna playlist HLS")
+        return delivered
+    }
+
+    companion object {
+        private val VIDARA_MIRROR_REGEX = Regex("""var\s+MIRROR\s*=\s*['"]([^'"]+)['"]""")
     }
 }
 

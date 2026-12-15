@@ -22,8 +22,10 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -193,15 +195,46 @@ class FlixLatamProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val links = FlixLatamPlayer.resolve(data)
-        var found = false
+        var emitted = 0
+        val linkCallback: (ExtractorLink) -> Unit = { link ->
+            emitted++
+            callback(link)
+        }
         for (link in links) {
-            found = true
+            if (link.direct) {
+                // El dominio rotado ya se ha resuelto hasta el HLS. Se entrega
+                // directamente, con el Referer y el user-agent que pide el CDN.
+                linkCallback.invoke(
+                    newExtractorLink(link.name, link.name, link.url, ExtractorLinkType.M3U8) {
+                        this.referer = link.referer
+                        this.headers = link.headers
+                    },
+                )
+                continue
+            }
             // Los enlaces apuntan a reproductores externos (Voe, Streamwish,
             // Vidhide...) que CloudStream ya trae extractores. El referer es la
             // pagina del reproductor, igual que en el reproductor del sitio.
-            loadExtractor(link.url, link.referer, subtitleCallback, callback)
+            // Un extractor que lance una excepcion (caida del hoster) no
+            // puede invalidar los demas servidores: se aislan y se sigue.
+            val loaded = try {
+                loadExtractor(
+                    link.url,
+                    link.referer,
+                    subtitleCallback,
+                    linkCallback,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w(name, "Fallo al resolver ${link.url}: ${e.message}")
+                false
+            }
+            if (!loaded) {
+                android.util.Log.w(name, "Ningun extractor pudo resolver ${link.url}")
+            }
         }
-        return found
+        return emitted > 0
     }
 
     // ---------- schema.org ----------

@@ -1,5 +1,3 @@
-version = 7
-
 android {
     namespace = "com.anonimo00.gnula"
     // Codigo comun a todos los proveedores (reproductor EMBED69, vimeos, Anubis...).

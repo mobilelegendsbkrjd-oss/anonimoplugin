@@ -1,5 +1,6 @@
 ﻿package com.anonimo00.animeonline
 
+import com.anonimo00.shared.PackedPlayer
 import com.anonimo00.shared.SearchHelper
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.Episode
@@ -38,6 +39,7 @@ import org.jsoup.nodes.Element
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import java.net.URLEncoder
 
 /**
  * Proveedor de anime en espanol latino con dos plantillas detras:
@@ -57,7 +59,7 @@ import javax.crypto.spec.SecretKeySpec
  * proveedor sirve las tres fuentes sin cambiar de logica.
  */
 class AnimeOnlineProvider : MainAPI() {
-    override var mainUrl = "https://veranime.ninja"
+    override var mainUrl = "https://www.veranime.ninja"
     override var name = "AnimeOnline"
     override var lang = "es"
     override val hasMainPage = true
@@ -113,9 +115,13 @@ class AnimeOnlineProvider : MainAPI() {
     private fun Element.toDooSearchResult(): SearchResponse? {
         val link = this.selectFirst(".details .title a[href]")?.attr("href")?.takeIf { it.startsWith("http") }
             ?: this.selectFirst(".image a[href]")?.attr("href")?.takeIf { it.startsWith("http") }
+            // La plantilla actual envuelve toda la tarjeta en un unico enlace.
+            ?: this.selectFirst("a[href]")?.attr("href")?.takeIf { it.startsWith("http") }
             ?: return null
         val title = this.selectFirst(".details .title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: this.selectFirst(".data h3")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: this.selectFirst("h3.title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: this.selectFirst("h3")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: this.selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
         val poster = this.selectFirst(".image img[data-src]")?.attr("data-src")?.takeIf { it.isNotBlank() }
@@ -124,6 +130,7 @@ class AnimeOnlineProvider : MainAPI() {
         val score = this.selectFirst(".meta .rating")?.text()?.trim()
             ?.let { Regex("""\d+(?:\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
         val year = this.selectFirst(".meta .year")?.text()?.trim()?.toIntOrNull()
+            ?: this.selectFirst(".wdate")?.text()?.trim()?.toIntOrNull()
             ?: this.selectFirst(".data > span")?.text()?.trim()?.toIntOrNull()
         return newTvSeriesSearchResponse(title, link, TvType.Anime) {
             this.posterUrl = fixUrlNull(poster)
@@ -142,7 +149,7 @@ class AnimeOnlineProvider : MainAPI() {
     private fun cards(document: Element): List<SearchResponse> {
         val film = document.select(".flw-item").mapNotNull { it.toFilmSearchResult() }
         if (film.isNotEmpty()) return film
-        return document.select("article.item, .result-item")
+        return document.select("article.item, article.w_item_a, .result-item")
             .mapNotNull { it.toDooSearchResult() }
             .distinctBy { it.url }
     }
@@ -296,22 +303,61 @@ class AnimeOnlineProvider : MainAPI() {
     /**
      * Busqueda en el sitio (la usa [search] con consultas alternativas).
      *
-     * `/?s=` es la busqueda de WordPress y vale en las dos plantillas;
-     * `/search/<q>/` es el alias de la plantilla film, por si la primera no
-     * encuentra nada (por ejemplo un titulo en otro idioma).
+     * La plantilla actual ya no pagina los resultados de WordPress: su
+     * pagina `search-no-results` muestra una lista lateral de títulos
+     * recientes aunque no haya coincidencias. Por eso se usa la API REST de
+     * WordPress, que devuelve exactamente las entradas `tvshows` y `movies`
+     * que coinciden con la consulta.
      */
     private suspend fun siteSearch(query: String): List<SearchResponse> {
-        val q = query.trim().replace(" ", "+")
-        for (path in listOf("/?s=$q", "/search/$q/")) {
-            val document = runCatching { fetch(path) { cards(it).isNotEmpty() } }
-                .getOrElse {
-                    Log.w(name, "Fallo al buscar \"$query\" en $path: ${it.message}")
-                    null
-                }?.document ?: continue
-            val found = cards(document)
-            if (found.isNotEmpty()) return found
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val results = LinkedHashMap<String, SearchResponse>()
+        for (type in listOf("tvshows", "movies")) {
+            // La API tambien puede quedar detrás del reto de Cloudflare: se
+            // pide con el interceptor para que se resuelva igual que el HTML.
+            val response = runCatching {
+                getStable(
+                    "$mainUrl/wp-json/wp/v2/$type?search=$encoded&per_page=24&page=1&_embed=1",
+                    headers = mapOf("Accept" to "application/json"),
+                )
+            }.getOrElse {
+                Log.w(name, "Fallo al buscar \"$query\" en $type: ${it.message}")
+                null
+            } ?: continue
+            if (!response.isSuccessful) continue
+            val items = runCatching { JSONArray(response.text) }.getOrNull() ?: continue
+            for (index in 0 until items.length()) {
+                val item = items.optJSONObject(index) ?: continue
+                val link = item.optString("link").takeIf { it.startsWith("http") } ?: continue
+                val rawTitle = item.optJSONObject("title")?.optString("rendered").orEmpty()
+                val title = Jsoup.parse(rawTitle).text().trim().takeIf { it.isNotBlank() } ?: continue
+                val poster = item.optJSONObject("_embedded")
+                    ?.optJSONArray("wp:featuredmedia")
+                    ?.optJSONObject(0)
+                    ?.optString("source_url")
+                    ?.takeIf { it.startsWith("http") }
+                results.putIfAbsent(
+                    link,
+                    newTvSeriesSearchResponse(title, link, TvType.Anime) {
+                        this.posterUrl = fixUrlNull(poster)
+                    },
+                )
+            }
         }
-        return emptyList()
+        if (results.isNotEmpty()) return results.values.take(24).toList()
+
+        // Reserva: la busqueda HTML del sitio. Solo se acepta si la pagina no
+        // es la de "sin resultados", que muestra una lista lateral de titulos
+        // recientes y daria falsos positivos.
+        val html = runCatching {
+            fetch("/?s=$encoded") { document -> cards(document).isNotEmpty() }.document
+        }.getOrNull() ?: return emptyList()
+        val htmlText = html.body().text()
+        if (NO_RESULTS_REGEX.containsMatchIn(htmlText)) {
+            Log.w(name, "La busqueda \"$query\" no devuelve resultados")
+            return emptyList()
+        }
+        return cards(html).take(24)
     }
 
     // ---------- load ----------
@@ -428,7 +474,10 @@ class AnimeOnlineProvider : MainAPI() {
             (1..MAX_REST_EPISODES).map { number ->
                 async {
                     runCatching {
-                        app.get("$base/wp-json/wp/v2/episodes?slug=$slug-episodio-$number").text
+                        getStable(
+                            "$base/wp-json/wp/v2/episodes?slug=$slug-episodio-$number",
+                            headers = mapOf("Accept" to "application/json"),
+                        ).text
                     }.getOrNull()
                 }
             }.awaitAll()
@@ -504,12 +553,19 @@ class AnimeOnlineProvider : MainAPI() {
                 if (post.isBlank() || nume.isBlank()) continue
                 val type = option.attr("data-type").ifBlank { "tv" }
                 val ajax = try {
+                    // La respuesta del episodio deja una cookie de sesion de
+                    // WordPress. El endpoint la exige: sin ella devuelve 400
+                    // con un cuerpo "0", aunque los parametros sean correctos.
+                    val cookies = response.cookies.entries
+                        .joinToString("; ") { "${it.key}=${it.value}" }
                     app.post(
                         "$origin/wp-admin/admin-ajax.php",
-                        headers = mapOf(
-                            "X-Requested-With" to "XMLHttpRequest",
-                            "Referer" to (response.url ?: origin),
-                        ),
+                        headers = buildMap {
+                            put("X-Requested-With", "XMLHttpRequest")
+                            put("Referer", response.url ?: origin)
+                            put("Origin", origin)
+                            if (cookies.isNotBlank()) put("Cookie", cookies)
+                        },
                         data = mapOf(
                             "action" to "doo_player_ajax",
                             "post" to post,
@@ -524,11 +580,13 @@ class AnimeOnlineProvider : MainAPI() {
                     Log.w(name, "Fallo al pedir el reproductor por ajax: ${e.message}")
                     null
                 } ?: continue
-                val embed = runCatching { JSONObject(ajax.text).optString("embed_url") }
-                    .getOrElse {
-                        Log.w(name, "La respuesta del ajax del reproductor no es un JSON valido: ${it.message}")
-                        null
-                    }?.takeIf { it.startsWith("http") }
+                val embed = runCatching {
+                    val json = JSONObject(ajax.text)
+                    json.optString("embed_url").ifBlank { json.optString("url") }
+                }.getOrElse {
+                    Log.w(name, "La respuesta del ajax del reproductor no es un JSON valido: ${it.message}")
+                    null
+                }?.takeIf { it.startsWith("http") }
                 if (embed == null) {
                     Log.w(name, "El ajax del reproductor no devolvio una url valida")
                     continue
@@ -674,21 +732,83 @@ class AnimeOnlineProvider : MainAPI() {
                     Log.w(name, "No se pudo descifrar el servidor del reproductor multiserver")
                     continue
                 }
+                // Zilla-networks publica la playlist directamente y no tiene
+                // extractor en CloudStream: se entrega como HLS sin intermediarios.
+                if (isDirectHls(real)) {
+                    callback(
+                        newExtractorLink(item.optString("name", "Zilla"), item.optString("name", "Zilla"), real, ExtractorLinkType.M3U8) {
+                            this.referer = source
+                            this.headers = mapOf("User-Agent" to PackedPlayer.DESKTOP_USER_AGENT)
+                        },
+                    )
+                    ok = true
+                    continue
+                }
+                // Se cuenta lo que se le pasa a la app: un extractor puede
+                // casar con la url y no entregar ningun enlace.
+                var delivered = 0
+                val linkCallback: (ExtractorLink) -> Unit = { link ->
+                    delivered++
+                    callback(link)
+                }
                 val loaded = try {
-                    loadExtractor(real, source, subtitleCallback, callback)
+                    loadExtractor(real, source, subtitleCallback, linkCallback)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(name, "Fallo al resolver el servidor $real: ${e.message}")
                     false
                 }
-                if (!loaded) {
+                if (!loaded || delivered == 0) {
                     Log.w(name, "Ningun extractor pudo resolver el servidor $real")
+                    // Los mirrors rotados (vibuxer, hglink, bysewihe...) no
+                    // están en la lista de extractores de CloudStream, pero
+                    // publican su playlist en el JavaScript de la pagina.
+                    if (packedLinks(item.optString("name", "Server"), real, source, linkCallback)) {
+                        ok = true
+                    }
                 }
-                ok = loaded || ok
+                ok = delivered > 0 || ok
             }
         }
         return ok
+    }
+
+    /**
+     * Resuelve un reproductor que publica su playlist empaquetada.
+     *
+     * Los mirrors que CloudStream no reconoce (vibuxer, hglink, bysewihe...)
+     * siguen publicando la fuente en su JavaScript: se desempaqueta y se
+     * entrega la playlist HLS directamente.
+     */
+    private suspend fun packedLinks(
+        serverName: String,
+        url: String,
+        source: String,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val sources = try {
+            PackedPlayer.resolve(url, source)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(name, "No se pudo leer el reproductor empaquetado $url: ${e.message}")
+            return false
+        }
+        var delivered = false
+        for (packed in sources) {
+            val clean = packed.url.substringBefore('?').lowercase()
+            if (!clean.endsWith(".m3u8") && !clean.contains("/m3u8/")) continue
+            callback(
+                newExtractorLink(serverName, serverName, packed.url, ExtractorLinkType.M3U8) {
+                    this.referer = packed.referer
+                    this.headers = mapOf("User-Agent" to PackedPlayer.DESKTOP_USER_AGENT)
+                },
+            )
+            delivered = true
+        }
+        if (!delivered) Log.w(name, "El reproductor $url no publico ninguna playlist HLS")
+        return delivered
     }
 
     /**
@@ -784,6 +904,12 @@ class AnimeOnlineProvider : MainAPI() {
         return true
     }
 
+    /** true si la URL es una playlist HLS que se puede entregar directamente. */
+    private fun isDirectHls(url: String): Boolean {
+        val clean = url.substringBefore('?').lowercase()
+        return clean.endsWith(".m3u8") || clean.contains("/m3u8/")
+    }
+
     /** base64 + xor con la clave del sitio (misma rutina que su javascript). */
     private fun xorDecode(encoded: String, key: String): String? = runCatching {
         val normalizado = encoded.replace('-', '+').replace('_', '/')
@@ -832,16 +958,26 @@ class AnimeOnlineProvider : MainAPI() {
         private const val MAX_REST_EPISODES = 24
 
         /**
-         * Dominios por orden de preferencia. `veranime.ninja` responde sin reto
-         * y trae el mismo catalogo que la red oficial; `ver2.animeonline.ninja`
-         * es el host definitivo de la web (detrás de Cloudflare, con bypass);
-         * `animeonline.one` redirige a 9anime.qpon (catalogo en ingles) como
-         * ultimo recurso.
+         * La pagina de "sin resultados" de la plantilla DooPlay muestra una
+         * lista lateral de titulos recientes: si se toma como respuesta, la
+         * busqueda parece funcionar cuando en realidad no ha encontrado nada.
+         */
+        private val NO_RESULTS_REGEX = Regex(
+            "search-no-results|no se (encontraron|hallaron)|no results|nothing found",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * Dominios por orden de preferencia.
+         *
+         * `www.veranime.ninja` es el host vigente y responde sin reto. Los
+         * hosts anteriores `ver2.animeonline.ninja`, `animeonline.ninja`,
+         * `ww3` y `ww4` ya no existen (NXDOMAIN), por lo que mantenerlos solo
+         * retrasaba cada peticion.
          */
         private val DOMAINS = listOf(
+            "https://www.veranime.ninja",
             "https://veranime.ninja",
-            "https://ver2.animeonline.ninja",
-            "https://animeonline.one",
         )
 
         /** Claves del reproductor megaplay (estan literalmente en su js). */

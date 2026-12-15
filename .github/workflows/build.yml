@@ -1,110 +1,286 @@
-name: Build
+name: Test Selectivo y Publicacion
 
-# https://docs.github.com/en/actions/learn-github-actions/workflow-syntax-for-github-actions#concurrency
-concurrency: 
-  group: "build"
+concurrency:
+  group: "build-${{ github.ref }}"
   cancel-in-progress: true
 
 on:
   push:
     branches:
-      # choose your default branch
       - master
       - main
-    paths-ignore:
-      - '*.md'
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  validate:
+    name: validate
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Checkout
+      - name: Checkout del codigo
         uses: actions/checkout@v4
         with:
           path: "src"
+          fetch-depth: 2
 
-      - name: Checkout builds
+      - name: Checkout de builds
         uses: actions/checkout@v4
         with:
           ref: "builds"
           path: "builds"
-      
-      - name: Clean old builds
-        run: find "$GITHUB_WORKSPACE/builds" -maxdepth 1 -type f \( -name '*.cs3' -o -name 'plugins.json' \) -delete
+          fetch-depth: 1
 
-      - name: Setup JDK 17
+      - name: Calcular la version
+        id: version
+        run: |
+          set -euo pipefail
+          # La version publicada no puede retroceder. Si esta ejecucion tiene un
+          # numero menor que el de la version ya publicada (por ejemplo porque
+          # la anterior se publico a mano), se publica el siguiente.
+          version=$(node "$GITHUB_WORKSPACE/src/tools/next-version.mjs" \
+            "$GITHUB_WORKSPACE/builds/plugins.json" "${{ github.run_number }}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::Version a publicar: $version (ejecucion ${{ github.run_number }})"
+
+      - name: Configurar Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Setup Android SDK
+      - name: Configurar la cache de Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Configurar Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
 
-      - name: Build Plugins
+      - name: Detectar modulos y proveedores modificados
+        id: changes
+        working-directory: src
+        run: node tools/changed-modules.mjs
+
+      - name: Ejecutar pruebas Gradle de los modulos modificados
+        if: steps.changes.outputs.modules != ''
+        working-directory: src
         run: |
-          cd $GITHUB_WORKSPACE/src
-          chmod +x gradlew
-          set -o pipefail
-          # El plugin de CloudStream se resuelve como -SNAPSHOT desde jitpack y
-          # puntualmente falla de forma transitoria, asi que se reintenta.
-          for attempt in 1 2 3; do
-            if ./gradlew make makePluginsJson 2>&1 | tee gradle-build.log; then
+          set -euo pipefail
+          chmod +x ./gradlew
+          tasks=""
+          for module in ${{ steps.changes.outputs.modules }}; do
+            tasks="$tasks :${module}:testDebugUnitTest"
+          done
+          echo "Tareas: $tasks"
+          tested=0
+          for attempt in 1 2 3 4 5; do
+            if ./gradlew $tasks --stacktrace; then
+              tested=1
               break
             fi
-            echo "::warning::Gradle fallo en el intento $attempt, se reintenta en 45 s"
-            sleep 45
+            if [ "$attempt" -lt 5 ]; then
+              delay=$((attempt * 45))
+              echo "::warning::Las pruebas Gradle fallaron en el intento $attempt; se reintentan en ${delay} s"
+              sleep "$delay"
+            fi
           done
-          if ! grep -q "BUILD SUCCESSFUL" gradle-build.log; then
-            # Los errores se sacan como anotaciones para poder leerlos sin
-            # iniciar sesion en GitHub.
-            grep -E "^e: |error:|FAILURE|What went wrong" gradle-build.log | head -30 | while read -r line; do
-              echo "::error::$line"
-            done
+          if [ "$tested" != "1" ]; then
             exit 1
           fi
 
-      - name: Cache busting en las urls de los plugins
+      - name: Verificar la suite funcional completa
+        working-directory: src
         run: |
-          cd $GITHUB_WORKSPACE/src
-          # La app comprueba el sha256 de cada .cs3 contra el fileHash del
-          # plugins.json. Sin un parametro unico por version, la CDN puede
-          # servir el .cs3 viejo mientras el plugins.json ya trae el hash
-          # nuevo -> "Extension hash mismatch" al descargar todo de golpe.
-          # Anadir el hash a la url hace que cada url apunte siempre al
-          # archivo exacto que describe.
-          node -e '
-            const fs = require("fs");
-            const file = "build/plugins.json";
-            const list = JSON.parse(fs.readFileSync(file, "utf8"));
-            for (const item of list) {
-              if (item.url && !item.url.includes("?")) {
-                item.url = item.url + "?v=" + (item.fileHash || "").replace(/[^a-zA-Z0-9]/g, "");
-              }
-            }
-            fs.writeFileSync(file, JSON.stringify(list, null, 4));
-            console.log("urls con cache busting: " + list.length);
-          '
+          set -euo pipefail
+          # La suite consulta CDNs reales: un fallo puntual de red no debe
+          # bloquear la publicacion, pero un fallo real sigue bloqueando el
+          # workflow tras varios intentos.
+          verified=0
+          for attempt in 1 2 3; do
+            if node tools/verify.mjs; then
+              verified=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 60))
+              echo "::warning::La suite funcional fallo en el intento $attempt; se reintenta en ${delay} s"
+              sleep "$delay"
+            fi
+          done
+          if [ "$verified" != "1" ]; then
+            echo "::error::La suite funcional completa no supero los tres intentos"
+            exit 1
+          fi
 
-      - name: Publish builds
+      - name: Compilar y generar el manifiesto
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+        working-directory: src
         run: |
-          cd $GITHUB_WORKSPACE/src
-          find . -path '*/build/*.cs3' -exec cp {} $GITHUB_WORKSPACE/builds/ \;
-          cp build/plugins.json $GITHUB_WORKSPACE/builds
-          # El manifiesto del repositorio tambien se publica en la rama builds
-          # para poder pegar esa URL en CloudStream -> Añadir repositorio.
-          cp repo.json $GITHUB_WORKSPACE/builds
+          set -euo pipefail
+          chmod +x ./gradlew
+          set -o pipefail
 
-      - name: Push builds
+          # El plugin de CloudStream se resuelve como -SNAPSHOT desde jitpack y
+          # Maven Central puede devolver 429 de forma transitoria. Se usan
+          # cinco intentos con espera creciente y cache de dependencias.
+          built=0
+          for attempt in 1 2 3 4 5; do
+            if ./gradlew clean make makePluginsJson 2>&1 | tee gradle-build.log; then
+              built=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay=$((attempt * 45))
+              echo "::warning::Gradle fallo en el intento $attempt; se reintenta en ${delay} s"
+              sleep "$delay"
+            fi
+          done
+
+          if [ "$built" != "1" ]; then
+            grep -E "^e: |error:|FAILURE|What went wrong" gradle-build.log \
+              | head -30 | while read -r line; do
+                echo "::error::$line"
+              done
+            exit 1
+          fi
+
+      - name: Preparar y validar los bytes publicables
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+          # prepare-build.mjs busca los .cs3 y repo.json en el directorio de
+          # trabajo, asi que se ejecuta desde src; la salida se deja en la
+          # raiz del workspace, que es donde la buscan la subida de
+          # artefactos y el job que publica.
+          OUTPUT_DIR: ${{ github.workspace }}/validated-build
+        working-directory: src
         run: |
-          cd $GITHUB_WORKSPACE/builds
+          set -euo pipefail
+          node tools/prepare-build.mjs build/plugins.json "$OUTPUT_DIR"
+          node tools/validate-build.mjs "$OUTPUT_DIR" "$PLUGIN_VERSION"
+
+      - name: Guardar los artefactos ya validados
+        uses: actions/upload-artifact@v4
+        with:
+          name: validated-plugins
+          path: validated-build
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # La misma version que se ha compilado y validado en el job anterior.
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Checkout del codigo
+        uses: actions/checkout@v4
+        with:
+          path: "src"
+          fetch-depth: 1
+
+      - name: Checkout de builds
+        uses: actions/checkout@v4
+        with:
+          ref: "builds"
+          path: "builds"
+          fetch-depth: 1
+
+      - name: Descargar los artefactos validados
+        uses: actions/download-artifact@v4
+        with:
+          name: validated-plugins
+          path: validated-build
+
+      - name: Copiar los .cs3 validados
+        run: |
+          set -euo pipefail
+          rm -f "$GITHUB_WORKSPACE"/builds/*.cs3
+          cp "$GITHUB_WORKSPACE"/validated-build/*.cs3 "$GITHUB_WORKSPACE/builds/"
+
+      - name: Publicar la rama builds
+        working-directory: builds
+        run: |
+          set -euo pipefail
           git config --local user.email "actions@github.com"
           git config --local user.name "GitHub Actions"
-          git add .
-          git commit --amend -m "Build $GITHUB_SHA" || exit 0   # do not error if nothing to commit
-          git push --force
+
+          # Primer commit: solo los bytes .cs3. Su SHA permite crear URLs
+          # inmutables, de modo que un manifiesto cacheado nunca pueda apuntar
+          # a un archivo distinto del que describe.
+          git add -A -f -- "*.cs3"
+          if ! git diff --cached --quiet; then
+            git commit \
+              -m "build(v${VERSION}): guardar artefactos inmutables" \
+              -m "Origen: ${GITHUB_SHA}; compilacion y pruebas completadas."
+          fi
+          artifact_commit=$(git rev-parse HEAD)
+
+          # Segundo commit: manifiesto que apunta a los bytes del primer
+          # commit y repo.json para registrar el repositorio de CloudStream.
+          node "$GITHUB_WORKSPACE/src/tools/pin-build.mjs" \
+            "$GITHUB_WORKSPACE/validated-build/plugins.json" \
+            "$GITHUB_WORKSPACE/validated-build" \
+            "$artifact_commit"
+          cp "$GITHUB_WORKSPACE"/validated-build/plugins.json plugins.json
+          cp "$GITHUB_WORKSPACE"/validated-build/repo.json repo.json
+          node "$GITHUB_WORKSPACE/src/tools/validate-build.mjs" \
+            "$GITHUB_WORKSPACE/builds" "$VERSION"
+          git add plugins.json repo.json
+          if ! git diff --cached --quiet; then
+            count=$(node -p "require('$GITHUB_WORKSPACE/builds/plugins.json').length")
+            git commit \
+              -m "build(v${VERSION}): publicar ${count} extensiones verificadas" \
+              -m "Origen: ${GITHUB_SHA}; hashes y tamanos validados antes del push."
+          fi
+          git push origin HEAD:builds
+
+      - name: Verificar las URLs publicas
+        working-directory: builds
+        run: |
+          set -euo pipefail
+          verified=0
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if node -e '
+              const fs = require("fs");
+              const crypto = require("crypto");
+              const list = JSON.parse(fs.readFileSync("plugins.json", "utf8"));
+              (async () => {
+                for (const item of list) {
+                  const response = await fetch(item.url);
+                  if (!response.ok) {
+                    throw new Error(item.internalName + ": HTTP " + response.status);
+                  }
+                  const bytes = Buffer.from(await response.arrayBuffer());
+                  const hash = crypto.createHash("sha256").update(bytes).digest("hex");
+                  if (item.fileHash !== "sha256-" + hash || item.fileSize !== bytes.length) {
+                    throw new Error(item.internalName + ": la URL publica todavia no coincide");
+                  }
+                }
+                console.log("OK: las " + list.length + " URLs publicas coinciden");
+              })().catch(error => {
+                console.error(error.message);
+                process.exit(1);
+              });
+            '; then
+              verified=1
+              break
+            fi
+            echo "::warning::La cache publica aun no coincide; reintentando"
+            sleep 10
+          done
+          if [ "$verified" != "1" ]; then
+            echo "::error::Las URLs publicas no coinciden con plugins.json"
+            exit 1
+          fi

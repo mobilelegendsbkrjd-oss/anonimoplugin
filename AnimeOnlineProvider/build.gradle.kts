@@ -1,5 +1,3 @@
-version = 9
-
 android {
     namespace = "com.anonimo00.animeonline"
     // Codigo comun a todos los proveedores (reproductor EMBED69, vimeos, Anubis...).
@@ -7,14 +5,14 @@ android {
 }
 
 cloudstream {
-    description = "Animes en espanol latino desde animeonline.one"
+    description = "Animes en espanol latino desde veranime.ninja y animeonline.one"
     authors = listOf("Anonimo-00")
     status = 1
     tvTypes = listOf(
         "Anime",
     )
     language = "es"
-    iconUrl = "https://animeonline.one/wp-content/uploads/2026/10/psyren.jpg"
+    iconUrl = "https://www.veranime.ninja/wp-content/uploads/2026/03/cropped-cropped-485dd3a5-d9ff-4223-a66c-26688335c706-scaled-1-1-192x192.png"
 }
 
 

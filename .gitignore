@@ -1,25 +1,62 @@
+# IDE y configuracion local
 *.iml
-.gradle
-/local.properties
-/.idea
-.DS_Store
-/build
-**/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
-.vscode
+.idea/
+.vscode/
+.kotlin/
 
-# Archivos temporales de depuracion (pueden contener tokens/cookies reales)
-tools/_expr_*.txt
-tools/_expr_*.js
-tools/cdp*.js
-tools/_balance.js
-tools/_cf*.js
+# Gradle, Android y artefactos generados
+.gradle/
+**/build/
+/build/
+/builds/
+/validated-build/
+local.properties
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.cs3
+
+# Node y herramientas locales
+node_modules/
+tools/emulator.ps1
 tools/_*.js
 tools/_*.mjs
+tools/_*.txt
+tools/cdp*.js
+tools/verify_*.txt
 tools/*.log
 tools/*.png
-tools/verify_*.txt
-.kotlin
+
+# Pruebas, informes y archivos temporales
+/captures/
+/screenshots/
+**/test-results/
+**/reports/tests/
+**/reports/androidTests/
+*.log
+*.tmp
+*.temp
+*.bak
+*.pid
+*.http
+*.har
+.gradle-file-watching
+
+# Secretos y datos locales
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+secrets.properties
+cookies*.txt
+*token*.txt
+
+# Sistema operativo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Capturas y archivos personales que no forman parte de la extension
+/cs-player.png

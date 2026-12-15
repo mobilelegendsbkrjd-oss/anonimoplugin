@@ -388,28 +388,21 @@ abstract class FastApiProvider : MainAPI() {
                 embed.quality?.takeIf { it.isNotBlank() },
             ).joinToString(" ").ifEmpty { embed.server ?: "Server" }
 
-            if (url.contains("vimeos.net")) {
-                // vimeos lleva el m3u8 cifrado con P.A.C.K.E.R: hay que
-                // desempaquetarlo para playable la playlist.
-                val media = try {
-                    Vimeos.resolve(url, data)
+            if (url.contains("vimeos.net") || url.contains("videoapp.zip")) {
+                // vimeos entrega la playlist con un reto anti-bot y una
+                // credencial que debe viajar en `X-XVS-Playback`. Algunos
+                // reproductores de la API son ademas una pagina-envoltorio
+                // (`videoapp.zip`) que contiene el iframe real de vimeos.
+                val resolved = try {
+                    resolveVimeosEmbed(url, data, subtitleCallback, linkCallback)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(name, "Fallo al resolver el reproductor de vimeos $url: ${e.message}")
-                    null
+                    false
                 }
-                if (media == null) {
+                if (!resolved) {
                     Log.w(name, "El reproductor de vimeos $url no devolvio ninguna fuente")
-                    continue
-                }
-                linkCallback.invoke(
-                    newExtractorLink(name, name, media.m3u8, ExtractorLinkType.M3U8) {
-                        this.referer = "https://vimeos.net/"
-                    }
-                )
-                for ((language, subtitle) in media.subtitles) {
-                    subtitleCallback.invoke(SubtitleFile(language, subtitle))
                 }
             } else {
                 // loadExtractor devuelve false cuando ningun extractor sabe
@@ -432,6 +425,57 @@ abstract class FastApiProvider : MainAPI() {
             Log.w(name, "No se obtuvo ningun enlace para $data")
         }
         return emitted > 0
+    }
+
+    /**
+     * Resuelve un reproductor de vimeos, directamente o envuelto en
+     * `videoapp.zip`.
+     *
+     * El CDN exige dos cosas: un user-agent de escritorio y la credencial
+     * `X-XVS-Playback` que entrega el reto `pg_challenge`. Sin las dos, la
+     * playlist responde 403 aunque la URL sea correcta.
+     */
+    private suspend fun resolveVimeosEmbed(
+        url: String,
+        source: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        var embedUrl = url
+        if (url.contains("videoapp.zip")) {
+            val wrapper = app.get(
+                url,
+                headers = mapOf(
+                    "Referer" to source,
+                    "User-Agent" to Vimeos.DESKTOP_USER_AGENT,
+                ),
+            )
+            val frame = wrapper.document.selectFirst("iframe[src]")
+                ?.attr("src")
+                ?.trim()
+                ?.takeIf { it.startsWith("http") }
+            if (frame == null) {
+                Log.w(name, "El envoltorio $url no contiene un iframe de vimeos")
+                return false
+            }
+            embedUrl = frame
+        }
+
+        val media = Vimeos.resolve(embedUrl, source) ?: return false
+        val headers = buildMap {
+            put("User-Agent", Vimeos.DESKTOP_USER_AGENT)
+            media.playbackCredential?.let { put("X-XVS-Playback", it) }
+        }
+        callback(
+            newExtractorLink(name, name, media.m3u8, ExtractorLinkType.M3U8) {
+                this.referer = embedUrl
+                this.headers = headers
+            },
+        )
+        for ((language, subtitle) in media.subtitles) {
+            subtitleCallback(SubtitleFile(language, subtitle))
+        }
+        return true
     }
 
     // ---------- conversores ----------

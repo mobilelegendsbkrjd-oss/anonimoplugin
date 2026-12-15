@@ -67,7 +67,7 @@ object DlnaUi {
      * saber de un vistazo si el movil esta corriendo la ultima version o una
      * anterior (el texto del dialogo cambia entre versiones).
      */
-    private const val PLUGIN_VERSION = 12
+    private const val PLUGIN_VERSION = 13
 
     /** Contexto de la aplicacion (lo pone el plugin al cargar). */
     var appContext: Context? = null
@@ -704,6 +704,9 @@ object DlnaUi {
         is PlaybackSource.Network -> {
             val mime = LocalMedia.mimeTypeOfUrl(source.url)
             val set = AvTransportClient.setUri(device, source.url, source.name, null, mime)
+            // Se manda a parar lo anterior: el televisor Samsung bloquea el
+            // transporte mientras carga lo que tenia antes.
+            if (set.ok) runCatching { AvTransportClient.resetTransport(device) }
             val play = if (set.ok) AvTransportClient.play(device) else set
             val ok = set.ok && play.ok
             SendResult(
@@ -713,13 +716,23 @@ object DlnaUi {
                         "Si en la tele aparece un aviso para permitir la conexion, " +
                         "aceptalo."
                 } else {
-                    "El televisor no acepto la orden (${set.explain()})"
+                    "El televisor no acepto la orden (${failReason(set, play)})"
                 },
                 url = source.url,
             )
         }
         is PlaybackSource.Local -> sendLocal(context, device, source)
     }
+
+    /**
+     * Explicacion del fallo.
+     *
+     * Se mira primero el `Play` y despues el `SetAVTransportURI`: si solo se
+     * mirase el primero, cuando el que falla es el segundo se diria "ok" y no
+     * se sabria que paso.
+     */
+    private fun failReason(set: AvTransportClient.Result, play: AvTransportClient.Result): String =
+        if (!play.ok) play.explain() else set.explain()
     /** Publica la descarga en el servidor local y la manda al televisor. */
     private fun sendLocal(
         context: Context,
@@ -758,7 +771,7 @@ object DlnaUi {
                     "Si en la tele aparece un aviso para permitir la conexion, " +
                     "aceptalo."
             } else {
-                "El televisor no acepto la orden (${set.explain()})"
+                "El televisor no acepto la orden (${failReason(set, play)})"
             },
             url = mediaUrl,
         )

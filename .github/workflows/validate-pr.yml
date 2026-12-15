@@ -1,0 +1,138 @@
+name: Validar PR
+
+# Este workflow mantiene su propio contador de ejecuciones. Asi una
+# validacion de PR no consume el GITHUB_RUN_NUMBER de la publicacion: el
+# siguiente push validado a master sigue siendo la version 64.
+on:
+  pull_request:
+    branches:
+      - master
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del codigo
+        uses: actions/checkout@v4
+        with:
+          path: "src"
+          fetch-depth: 2
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configurar la cache de Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Detectar modulos y proveedores modificados
+        id: changes
+        working-directory: src
+        run: node tools/changed-modules.mjs
+
+      - name: Ejecutar pruebas Gradle de los modulos modificados
+        if: steps.changes.outputs.modules != ''
+        working-directory: src
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          tasks=""
+          for module in ${{ steps.changes.outputs.modules }}; do
+            tasks="$tasks :${module}:testDebugUnitTest"
+          done
+          echo "Tareas: $tasks"
+          tested=0
+          for attempt in 1 2 3 4 5; do
+            if ./gradlew $tasks --stacktrace; then
+              tested=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay=$((attempt * 45))
+              echo "::warning::Las pruebas Gradle fallaron en el intento $attempt; se reintentan en ${delay} s"
+              sleep "$delay"
+            fi
+          done
+          if [ "$tested" != "1" ]; then
+            exit 1
+          fi
+
+      - name: Verificar la suite funcional completa
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # La suite consulta CDNs reales: un fallo puntual de red no debe
+          # bloquear la publicacion, pero un fallo real sigue bloqueando el
+          # workflow tras varios intentos.
+          verified=0
+          for attempt in 1 2 3; do
+            if node tools/verify.mjs; then
+              verified=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 60))
+              echo "::warning::La suite funcional fallo en el intento $attempt; se reintenta en ${delay} s"
+              sleep "$delay"
+            fi
+          done
+          if [ "$verified" != "1" ]; then
+            echo "::error::La suite funcional completa no supero los tres intentos"
+            exit 1
+          fi
+
+      - name: Compilar y generar el manifiesto
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        working-directory: src
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          set -o pipefail
+
+          # El plugin de CloudStream se resuelve como -SNAPSHOT desde jitpack y
+          # Maven Central puede devolver 429 de forma transitoria. Se usan
+          # cinco intentos con espera creciente y cache de dependencias.
+          built=0
+          for attempt in 1 2 3 4 5; do
+            if ./gradlew clean make makePluginsJson 2>&1 | tee gradle-build.log; then
+              built=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay=$((attempt * 45))
+              echo "::warning::Gradle fallo en el intento $attempt; se reintenta en ${delay} s"
+              sleep "$delay"
+            fi
+          done
+
+          if [ "$built" != "1" ]; then
+            grep -E "^e: |error:|FAILURE|What went wrong" gradle-build.log \
+              | head -30 | while read -r line; do
+                echo "::error::$line"
+              done
+            exit 1
+          fi
+
+      - name: Preparar y validar los bytes publicables
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        working-directory: src
+        run: |
+          set -euo pipefail
+          node tools/prepare-build.mjs build/plugins.json validated-build
+          node tools/validate-build.mjs validated-build "$GITHUB_RUN_NUMBER"

@@ -1,5 +1,3 @@
-version = 9
-
 android {
     namespace = "com.anonimo00.flixlatam"
     // Codigo comun a todos los proveedores (reproductor EMBED69, Anubis...).

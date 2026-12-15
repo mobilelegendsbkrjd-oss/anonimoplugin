@@ -1,5 +1,3 @@
-version = 8
-
 android {
     namespace = "com.anonimo00.flixcorn"
     // Codigo comun a todos los proveedores (reproductor EMBED69, vimeos, Anubis...).

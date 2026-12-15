@@ -1,6 +1,7 @@
 ﻿package com.anonimo00.verpeliculasultra
 
 import android.util.Log
+import com.anonimo00.shared.PackedPlayer
 import com.anonimo00.shared.SearchHelper
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -195,6 +196,9 @@ class VerPeliculasUltraProvider : MainAPI() {
                 val playlist = resolveHgCloud(url)
                 if (playlist == null) {
                     Log.w(name, "No se pudo resolver el reproductor de hgcloud.to: $url")
+                    // El rotador puede apuntar a un dominio nuevo: se prueba
+                    // el JavaScript empaquetado del propio reproductor.
+                    packedLinks(name, url, data, linkCallback)
                     continue
                 }
                 linkCallback.invoke(
@@ -204,17 +208,26 @@ class VerPeliculasUltraProvider : MainAPI() {
                 )
             } else {
                 // loadExtractor devuelve false si ningun extractor sabe
-                // resolver esa url.
+                // resolver esa url. Tambien se cuenta lo entregado: un
+                // extractor puede casar con la url y no pasar ningun enlace.
+                var delivered = 0
+                val serverCallback: (ExtractorLink) -> Unit = { link ->
+                    delivered++
+                    linkCallback(link)
+                }
                 val loaded = try {
-                    loadExtractor(url, data, subtitleCallback, linkCallback)
+                    loadExtractor(url, data, subtitleCallback, serverCallback)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(name, "Fallo al resolver el reproductor $url: ${e.message}")
                     false
                 }
-                if (!loaded) {
+                if (!loaded || delivered == 0) {
                     Log.w(name, "Ningun extractor pudo resolver el reproductor $url")
+                    // Los mirrors rotados no estan en la lista de extractores
+                    // de CloudStream, pero publican su playlist empaquetada.
+                    packedLinks(name, url, data, serverCallback)
                 }
             }
         }
@@ -255,6 +268,42 @@ class VerPeliculasUltraProvider : MainAPI() {
             }
         }
         return null
+    }
+
+    /**
+     * Resuelve un reproductor que publica su playlist empaquetada.
+     *
+     * Los mirrors rotados no estan en la lista de extractores de
+     * CloudStream, pero su JavaScript publica la playlist.
+     */
+    private suspend fun packedLinks(
+        serverName: String,
+        url: String,
+        source: String,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val sources = try {
+            PackedPlayer.resolve(url, source)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(name, "No se pudo leer el reproductor empaquetado $url: ${e.message}")
+            return false
+        }
+        var delivered = false
+        for (packed in sources) {
+            val clean = packed.url.substringBefore('?').lowercase()
+            if (!clean.endsWith(".m3u8") && !clean.contains("/m3u8/")) continue
+            callback(
+                newExtractorLink(serverName, serverName, packed.url, ExtractorLinkType.M3U8) {
+                    this.referer = packed.referer
+                    this.headers = mapOf("User-Agent" to PackedPlayer.DESKTOP_USER_AGENT)
+                },
+            )
+            delivered = true
+        }
+        if (!delivered) Log.w(name, "El reproductor $url no publico ninguna playlist HLS")
+        return delivered
     }
 
     companion object {

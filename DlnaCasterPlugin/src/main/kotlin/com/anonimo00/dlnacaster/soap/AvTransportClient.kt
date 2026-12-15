@@ -60,6 +60,10 @@ object AvTransportClient {
                 "$description (error UPnP $codeValue)"
             }
         }
+
+        /** true si el fallo es el transporte bloqueado del televisor. */
+        internal fun isTransportLocked(): Boolean =
+            detail.contains("705") || detail.contains("Transport is locked", ignoreCase = true)
     }
 
     /**
@@ -111,12 +115,44 @@ object AvTransportClient {
     }
 
     /**
+     * Libera el transporte del televisor.
+     *
+     * Los televisores Samsung (Tizen) **bloquean el transporte** despues de
+     * reproducir: el siguiente `Play` responde `705 Transport is locked` y no
+     * se desbloquea hasta que pasa un tiempo (unos 30 s) o hasta que se le
+     * vacia la URI.
+     *
+     * La forma de desbloquearlo es mandarle un `SetAVTransportURI` con la URI
+     * **vacia**: el televisor pasa a `NO_MEDIA_PRESENT` y acepta el siguiente
+     * `Play`. Se hace un `Stop` antes, para que suene a limpo.
+     *
+     * @return true si el transporte ha quedado libre.
+     */
+    fun resetTransport(device: UpnpDevice): Boolean {
+        // Para primero: si no, el televisor ignora el vaciado.
+        runCatching { send(device, "Stop", "<InstanceID>0</InstanceID>") }
+        val empty = envelope(
+            "SetAVTransportURI",
+            "<InstanceID>0</InstanceID>" +
+                "<CurrentURI></CurrentURI>" +
+                "<CurrentURIMetaData></CurrentURIMetaData>",
+        )
+        val result = send(device, "SetAVTransportURI", empty)
+        if (!result.ok) Log.w(TAG, "No se pudo liberar el transporte: ${result.explain()}")
+        // El televisor tarda un instante en aplicar el vaciado.
+        runCatching { Thread.sleep(600) }
+        return result.ok
+    }
+
+    /**
      * Empieza la reproduccion.
      *
-     * Se reintenta una vez: algunos televisores (el Samsung Tizen entre
-     * ellos) responden "701 Transition not available" si se les pide
-     * reproducir nada mas que han recibido la URL, y al segundo intento ya
-     * estan listos.
+     * Se reintenta: algunos televisores (el Samsung Tizen entre ellos)
+     * responden "701 Transition not available" si se les pide reproducir nada
+     * mas que han recibido la URL, y al segundo intento ya estan listos.
+     *
+     * Tambien se libera el transporte antes de intentarlo, porque el
+     * televisor lo bloquea mientras esta cargando lo anterior (error 705).
      */
     fun play(device: UpnpDevice): Result {
         val first = send(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
@@ -128,6 +164,17 @@ object AvTransportClient {
             val second = send(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
             if (second.ok) return second
             return second
+        }
+        // "Transport is locked" (705): el televisor sigue con lo anterior.
+        // Se libera el transporte y se prueba otra vez.
+        if (first.isTransportLocked()) {
+            Log.w(TAG, "El transporte estaba bloqueado; se libera y se reintenta")
+            if (resetTransport(device)) {
+                runCatching { Thread.sleep(500) }
+                val retry = send(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+                if (retry.ok) return retry
+                return retry
+            }
         }
         return first
     }

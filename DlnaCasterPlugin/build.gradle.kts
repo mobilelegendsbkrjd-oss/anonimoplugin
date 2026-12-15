@@ -1,5 +1,3 @@
-version = 12
-
 android {
     namespace = "com.anonimo00.dlnacaster"
 }

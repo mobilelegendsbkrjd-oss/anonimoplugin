@@ -226,9 +226,9 @@ internal object SoloLatinoStream {
     private fun isStream(url: String): Boolean {
         val clean = url.substringBefore('?').lowercase()
         return clean.endsWith(".m3u8") ||
-                clean.endsWith(".txt") ||
-                clean.endsWith(".mp4") ||
-                clean.contains("/stream/")
+            clean.endsWith(".txt") ||
+            clean.endsWith(".mp4") ||
+            clean.contains("/stream/")
     }
 
     /** Convierte una url relativa del reproductor en absoluta. */

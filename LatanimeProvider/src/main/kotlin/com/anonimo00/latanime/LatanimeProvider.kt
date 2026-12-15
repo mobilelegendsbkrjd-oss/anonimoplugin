@@ -2,6 +2,7 @@
 
 import android.util.Base64
 import android.util.Log
+import com.anonimo00.shared.PackedPlayer
 import com.anonimo00.shared.SearchHelper
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -19,6 +20,7 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
@@ -194,12 +196,51 @@ class LatanimeProvider : MainAPI() {
             }
             if (!loaded) {
                 Log.w(name, "Ningun extractor pudo resolver el reproductor $url ($name)")
+                // Los mirrors rotados no estan en la lista de extractores de
+                // CloudStream, pero publican su playlist empaquetada.
+                packedLinks(name, url, data, linkCallback)
             }
         }
         if (emitted == 0) {
             Log.w(name, "No se obtuvo ningun enlace para $data")
         }
         return emitted > 0
+    }
+
+    /**
+     * Resuelve un reproductor que publica su playlist empaquetada.
+     *
+     * Los mirrors de StreamWish y de la familia VidHide no estan en la lista
+     * de extractores de CloudStream, pero su JavaScript publica la playlist.
+     */
+    private suspend fun packedLinks(
+        serverName: String,
+        url: String,
+        source: String,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val sources = try {
+            PackedPlayer.resolve(url, source)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(name, "No se pudo leer el reproductor empaquetado $url: ${e.message}")
+            return false
+        }
+        var delivered = false
+        for (packed in sources) {
+            val clean = packed.url.substringBefore('?').lowercase()
+            if (!clean.endsWith(".m3u8") && !clean.contains("/m3u8/")) continue
+            callback(
+                newExtractorLink(serverName, serverName, packed.url, ExtractorLinkType.M3U8) {
+                    this.referer = packed.referer
+                    this.headers = mapOf("User-Agent" to PackedPlayer.DESKTOP_USER_AGENT)
+                },
+            )
+            delivered = true
+        }
+        if (!delivered) Log.w(name, "El reproductor $url no publico ninguna playlist HLS")
+        return delivered
     }
 }
 

@@ -1,5 +1,3 @@
-version = 19
-
 android {
     namespace = "com.anonimo00.sololatino"
     // Codigo comun a todos los proveedores (reproductor EMBED69, Anubis...).
@@ -18,7 +16,7 @@ cloudstream {
         "AsianDrama",
     )
     language = "es"
-    iconUrl = "https://sololatino.net/images/logo.png"
+    iconUrl = "https://icons.duckduckgo.com/ip3/sololatino.net.ico"
 }
 
 

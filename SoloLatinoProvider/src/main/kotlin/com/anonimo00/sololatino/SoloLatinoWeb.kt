@@ -283,7 +283,7 @@ internal object SoloLatinoWeb {
     /** Chrome de escritorio, para cuando el sitio no acepta el del movil. */
     private const val DESKTOP_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+            "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
     /**
      * User-agents que se prueban, en orden.
@@ -298,9 +298,9 @@ internal object SoloLatinoWeb {
      */
     private val USER_AGENTS = listOf(
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+            "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 12; moto g52) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+            "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
         DESKTOP_USER_AGENT,
     )
 
@@ -347,7 +347,7 @@ internal object SoloLatinoWeb {
     /** User-agent con el que se abre el navegador. */
     private fun currentUserAgent(): String {
         userAgent?.let { return it }
-        // El de Chrome: es el unico que el sitio acepta de verdad (ver
+        // El de Brave: es el unico que el sitio acepta de verdad (ver
         // USER_AGENTS).
         userAgent = USER_AGENTS.first()
         return userAgent!!
@@ -430,7 +430,7 @@ internal object SoloLatinoWeb {
      * user-agent de escritorio suele dejar pasar la pagina.
      */
     internal suspend fun useAlternativeUserAgent() {
-        // El navegador ya se abre con el user-agent de Chrome: si el sitio lo
+        // El navegador ya se abre con el user-agent de Brave: si el sitio lo
         // rechaza, se prueban los de la lista (ver [useNextUserAgent]).
         if (!useNextUserAgent()) {
             Log.w(TAG, "Ya se han probado todos los user-agents")
@@ -661,8 +661,8 @@ internal object SoloLatinoWeb {
                 decode(
                     evalRaw(
                         "String(performance.timeOrigin||0)+" +
-                                "String.fromCharCode(1)+location.href+" +
-                                "String.fromCharCode(1)+document.readyState",
+                            "String.fromCharCode(1)+location.href+" +
+                            "String.fromCharCode(1)+document.readyState",
                     ),
                 )
             }.getOrNull().orEmpty()
@@ -727,7 +727,7 @@ internal object SoloLatinoWeb {
     internal suspend fun navigateReal(url: String): Boolean {
         val web = ensureView()
         withContext(Dispatchers.Main) {
-            // La navegacion conserva las Client Hints de Chrome de la pagina
+            // La navegacion conserva las Client Hints de Brave de la pagina
             // actual y mantiene las cookies de la sesion.
             web.evaluateJavascript("location.href=${JSONObject.quote(url)};1") { }
         }
@@ -811,13 +811,13 @@ internal object SoloLatinoWeb {
         val web = ensureView()
         val sandbox = if (sandboxed) " sandbox=\"allow-same-origin\"" else ""
         val html = "<!doctype html><html><head><meta charset=\"utf-8\"></head>" +
-                "<body style=\"margin:0;background:#000\">" +
-                "<iframe id=\"player\" src=\"${escapeAttribute(url)}\"$sandbox " +
-                "style=\"border:0;width:100%;height:100vh\"></iframe>" +
-                "</body></html>"
+            "<body style=\"margin:0;background:#000\">" +
+            "<iframe id=\"player\" src=\"${escapeAttribute(url)}\"$sandbox " +
+            "style=\"border:0;width:100%;height:100vh\"></iframe>" +
+            "</body></html>"
         withContext(Dispatchers.Main) {
             // La pagina local se carga con la misma huella que las navegaciones
-            // reales del sitio, incluidas las Client Hints de Chrome.
+            // reales del sitio, incluidas las Client Hints de Brave.
             web.loadDataWithBaseURL(origin, html, "text/html", "utf-8", null)
         }
         this.origin = origin
@@ -862,9 +862,9 @@ internal object SoloLatinoWeb {
     internal suspend fun evalAsync(script: String): String {
         evalRaw(
             "window.__slOk=false;window.__slVal=null;" +
-                    "Promise.resolve().then(function(){return (" + script + ");})" +
-                    ".then(function(v){window.__slVal=(v===undefined||v===null)?'':String(v);window.__slOk=true;}," +
-                    "function(e){window.__slVal='__SL_ERROR__'+(e&&e.message?e.message:String(e));window.__slOk=true;});1;"
+                "Promise.resolve().then(function(){return (" + script + ");})" +
+                ".then(function(v){window.__slVal=(v===undefined||v===null)?'':String(v);window.__slOk=true;}," +
+                "function(e){window.__slVal='__SL_ERROR__'+(e&&e.message?e.message:String(e));window.__slOk=true;});1;"
         )
         val deadline = System.currentTimeMillis() + SCRIPT_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
@@ -1077,7 +1077,6 @@ internal class SoloLatinoBrowser internal constructor() {
             "sololatino.net respondio HTTP $status a $url",
         )
     }
-
     /**
      * Cloudflare sometimes answers 200 with its block page instead of the
      * real one. It is detected here so that the provider reports a clear
@@ -1104,7 +1103,7 @@ internal class SoloLatinoBrowser internal constructor() {
             Log.w(
                 SoloLatinoWeb.TAG,
                 "bloqueo de Cloudflare en $url: " +
-                        body.take(160).replace(Regex("\\s+"), " "),
+                    body.take(160).replace(Regex("\\s+"), " "),
             )
             throw SoloLatinoBlockedException(
                 "Cloudflare ha bloqueado el acceso a sololatino.net ($url)"
@@ -1114,7 +1113,7 @@ internal class SoloLatinoBrowser internal constructor() {
             Log.w(
                 SoloLatinoWeb.TAG,
                 "el sitio rechaza el navegador en $url: " +
-                        body.take(160).replace(Regex("\\s+"), " "),
+                    body.take(160).replace(Regex("\\s+"), " "),
             )
             // Se deja la pagina entera en el log: sirve para ver que pide
             // el sitio al navegador que no le gusta.
@@ -1137,9 +1136,9 @@ internal class SoloLatinoBrowser internal constructor() {
      */
     internal fun isRejected(body: String): Boolean =
         body.contains("Navegador no compatible") ||
-                body.contains("navegador no compatible") ||
-                body.contains("Abre SoloLatino en tu navegador") ||
-                body.contains("App no autorizada")
+            body.contains("navegador no compatible") ||
+            body.contains("Abre SoloLatino en tu navegador") ||
+            body.contains("App no autorizada")
 
     /**
      * Loads [url] as a real navigation and returns the rendered DOM.
@@ -1211,10 +1210,10 @@ internal class SoloLatinoBrowser internal constructor() {
     /** true si el HTML es la pagina de comprobacion de Cloudflare. */
     private fun isChallenge(body: String): Boolean =
         body.contains("Just a moment") ||
-                body.contains("cf-challenge") ||
-                body.contains("challenge-platform") ||
-                body.contains("Checking your browser") ||
-                body.contains("Verificando si eres humano")
+            body.contains("cf-challenge") ||
+            body.contains("challenge-platform") ||
+            body.contains("Checking your browser") ||
+            body.contains("Verificando si eres humano")
 
     /** Says if the loaded page has an element that matches [selector]. */
     private suspend fun hasElement(selector: String): Boolean {
@@ -1293,18 +1292,18 @@ internal class SoloLatinoBrowser internal constructor() {
             val state = runCatching {
                 eval(
                     "(()=>{try{const f=document.getElementById('player');" +
-                            "if(!f||!f.contentDocument)return 'sin iframe';" +
-                            "const d=f.contentDocument;" +
-                            "return (d.readyState||'?')+'|'+(d.documentElement?d.documentElement.outerHTML.length:0);" +
-                            "}catch(e){return 'error: '+e.message;}})()",
+                        "if(!f||!f.contentDocument)return 'sin iframe';" +
+                        "const d=f.contentDocument;" +
+                        "return (d.readyState||'?')+'|'+(d.documentElement?d.documentElement.outerHTML.length:0);" +
+                        "}catch(e){return 'error: '+e.message;}})()",
                 )
             }.getOrNull().orEmpty()
             if (state.startsWith("complete|")) {
                 val html = runCatching {
                     eval(
                         "(()=>{try{const f=document.getElementById('player');" +
-                                "return f.contentDocument.documentElement.outerHTML;}" +
-                                "catch(e){return '';}})()",
+                            "return f.contentDocument.documentElement.outerHTML;}" +
+                            "catch(e){return '';}})()",
                     )
                 }.getOrNull().orEmpty()
                 Log.d(

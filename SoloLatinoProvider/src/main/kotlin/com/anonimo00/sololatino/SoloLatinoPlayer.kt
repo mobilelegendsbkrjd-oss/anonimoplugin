@@ -187,9 +187,13 @@ internal object SoloLatinoPlayer {
                         "servidor ${server.label} falló: $reason",
                     )
                 }
-                // El servidor principal suele bastar; si ya hay enlaces no hace
-                // falta seguir gastando tiempo con los demas.
-                if (links.isNotEmpty()) return@withBrowser Resolution(links.values.toList(), failures)
+                // EMBED69 va primero y ya devuelve todas sus opciones
+                // (varias calidades y los reproductores de respaldo). No se
+                // sigue con el reproductor principal: tarda 30 s y ademas
+                // suele rechazar el navegador embebido.
+                if (links.isNotEmpty()) {
+                    return@withBrowser Resolution(links.values.toList(), failures)
+                }
             }
             Resolution(links.values.toList(), failures)
         }
@@ -205,24 +209,22 @@ internal object SoloLatinoPlayer {
         for (button in buttons) {
             val label = button.text().trim().ifEmpty { "Principal" }
             val resolved = button.attr("data-resolved-url").trim()
-            if (resolved.isNotBlank()) {
-                items.put(
-                    JSONObject()
-                        .put("label", label)
-                        .put("resolved", resolved)
-                        .put("type", button.attr("data-resolved-type").trim()),
-                )
-                continue
-            }
             val token = button.attr("data-player-token").trim()
-            if (token.isBlank()) continue
+
+            // La URL guardada en el HTML puede caducar antes de que se pulse
+            // el boton (es una firma temporal). Por eso siempre se canjea el
+            // token contra la API y la URL guardada solo se usa si la API no
+            // responde. Este es el mismo camino que sigue el sitio.
+            if (token.isBlank() && resolved.isBlank()) continue
             items.put(
                 JSONObject()
                     .put("label", label)
                     .put("token", token)
+                    .put("resolved", resolved)
+                    .put("type", button.attr("data-resolved-type").trim())
                     // El escudo caduca cada minuto, asi que se calcula aqui y
                     // no en el navegador.
-                    .put("shield", SoloLatinoShield.render(token)),
+                    .put("shield", if (token.isBlank()) "" else SoloLatinoShield.render(token)),
             )
         }
         if (items.length() == 0) return emptyList()
@@ -232,15 +234,20 @@ internal object SoloLatinoPlayer {
             const xsrf=(document.cookie.split(';').map(s=>s.trim()).find(s=>s.indexOf('XSRF-TOKEN=')===0)||'').substring(10);
             const out=[];
             for(const it of items){
-              if(it.resolved){out.push({label:it.label,url:it.resolved,type:it.type||''});continue;}
-              try{
-                const r=await fetch('/api/player-url',{method:'POST',credentials:'include',
-                  headers:{'Accept':'application/json, text/plain, */*','Content-Type':'application/json',
-                           'X-Requested-With':'XMLHttpRequest','X-XSRF-TOKEN':xsrf,'X-SL-Render':it.shield},
-                  body:JSON.stringify({t:it.token})});
-                const t=await r.text();let j=null;try{j=JSON.parse(t)}catch(e){}
-                out.push({label:it.label,url:(j&&j.url)||'',type:(j&&j.type)||'',status:r.status});
-              }catch(e){out.push({label:it.label,url:'',type:'',status:0});}
+              let url='',type='',status=0;
+              if(it.token){
+                try{
+                  const r=await fetch('/api/player-url',{method:'POST',credentials:'include',
+                    headers:{'Accept':'application/json, text/plain, */*','Content-Type':'application/json',
+                             'X-Requested-With':'XMLHttpRequest','X-XSRF-TOKEN':xsrf,'X-SL-Render':it.shield},
+                    body:JSON.stringify({t:it.token})});
+                  status=r.status;
+                  const t=await r.text();let j=null;try{j=JSON.parse(t)}catch(e){}
+                  url=(j&&j.url)||'';type=(j&&j.type)||'';
+                }catch(e){status=0;}
+              }
+              if(!url){url=it.resolved||'';type=type||it.type||'';}
+              out.push({label:it.label,url:url,type:type,status:status});
             }
             return JSON.stringify(out);})()
         """.trimIndent()
@@ -292,31 +299,68 @@ internal object SoloLatinoPlayer {
     }
 
     /**
-     * Resuelve los servidores que da el reproductor EMBED69 (Voe, Streamwish,
-     * Vidhide...).
+     * Resuelve los servidores que da el reproductor EMBED69.
      *
-     * Cada servidor se abre en el navegador y se espera a que pida su
-     * playlist: asi se obtiene el video directamente, sin depender de los
-     * extractores de CloudStream (que con estos reproductores fallan y
-     * dejan la descarga sin enlaces).
+     * EMBED69 publica los servidores agrupados por idioma. En el grupo LAT
+     * suele haber tres: Vidhide, Streamwish y Voe. Vidhide es el unico que
+     * deja un HLS directo que responde, asi que se abre en el navegador y se
+     * entrega su enlace. Los demas se devuelven como reproductores externos
+     * para que CloudStream los resuelva con sus extractores: asi hay varias
+     * opciones si el enlace directo falla.
      *
-     * Si ningun servidor responde se devuelven los enlaces al reproductor,
-     * por si CloudStream consigue resolverlos.
+     * Solo interesa el audio latino/espanol: EMBED69 tambien publica la
+     * version subtitulada ("SUB") y esa no se devuelve.
      */
     private suspend fun resolveEmbed69(url: String, pageUrl: String): List<SoloLatinoLink> {
         // Los dominios que da el reproductor son los que funcionan (por
         // ejemplo `morencius.com`): los "arreglados" que usa CloudStream
-        // devuelven 404, asi que se abren tal cual en el navegador.
+        // devuelven 404, asi que para el navegador se abren tal cual.
         val servers = Embed69.resolve(url, pageUrl, fixHosts = false)
+            .filter { isSpanish(it.name) }
+            // Vidhide primero: es el que responde; despues Streamwish y Voe.
+            .sortedBy { providerPriority(it.name) }
         if (servers.isEmpty()) return emptyList()
-        val fallbacks = servers.map {
-            SoloLatinoLink(it.name, Embed69.fixHost(it.url), SoloLatinoKind.EMBED, referer = it.referer)
-        }
-        for (server in servers) {
+
+        val links = LinkedHashMap<String, SoloLatinoLink>()
+        // Vidhide y Streamwish se abren en el navegador: a veces dejan un HLS
+        // directo en el DOM. Si no sacan nada, se dejan como EMBED para que
+        // CloudStream los resuelva con su extractor.
+        for (server in servers.filter { isVidhide(it.name) || isStreamwish(it.name) }) {
             val direct = SoloLatinoStream.resolve(server.name, server.url, server.referer)
-            if (direct != null) return listOf(direct) + fallbacks
+            var gotDirect = false
+            for (link in direct) {
+                links.putIfAbsent(link.url, link)
+                gotDirect = true
+            }
+            if (!gotDirect) {
+                val embedUrl = Embed69.fixHost(server.url)
+                links.putIfAbsent(
+                    "embed:$embedUrl",
+                    SoloLatinoLink(
+                        server.name,
+                        embedUrl,
+                        SoloLatinoKind.EMBED,
+                        referer = server.referer,
+                    ),
+                )
+            }
         }
-        return fallbacks
+        // El resto (Voe...) se deja como EMBED, con el dominio que conocen
+        // los extractores de CloudStream.
+        for (server in servers) {
+            if (isVidhide(server.name) || isStreamwish(server.name)) continue
+            val embedUrl = Embed69.fixHost(server.url)
+            links.putIfAbsent(
+                "embed:$embedUrl",
+                SoloLatinoLink(
+                    server.name,
+                    embedUrl,
+                    SoloLatinoKind.EMBED,
+                    referer = server.referer,
+                ),
+            )
+        }
+        return links.values.toList()
     }
 
     /**
@@ -395,7 +439,8 @@ internal object SoloLatinoPlayer {
         val list = runCatching { JSONObject(listText) }.getOrNull() ?: return emptyList()
 
         val links = LinkedHashMap<String, SoloLatinoLink>()
-        for ((language, servers) in serversByLanguage(list)) {
+        // Solo audio latino/espanol: la version subtitulada no interesa.
+        for ((language, servers) in serversByLanguage(list).filterKeys { isSpanish(it) }) {
             for (index in 0 until servers.length()) {
                 val server = servers.optJSONArray(index) ?: continue
                 val label = server.optString(0)
@@ -416,7 +461,7 @@ internal object SoloLatinoPlayer {
                         SoloLatinoLink(
                             "$language [$label]",
                             resolved.optString("url"),
-                            SoloLatinoKind.MP4,
+                            SoloLatinoKind.EMBED,
                             referer = playerUrl,
                         ),
                     )
@@ -460,7 +505,6 @@ internal object SoloLatinoPlayer {
             for (link in resolveHttpUrl(url, type, label, pageUrl)) {
                 links.putIfAbsent(link.url, link)
             }
-            if (links.isNotEmpty()) return links.values.toList()
         }
 
         val tokens = buttons
@@ -642,7 +686,8 @@ internal object SoloLatinoPlayer {
         if (list == null) return emptyList()
 
         val links = LinkedHashMap<String, SoloLatinoLink>()
-        for ((language, servers) in serversByLanguage(list)) {
+        // Solo audio latino/espanol: la version subtitulada no interesa.
+        for ((language, servers) in serversByLanguage(list).filterKeys { isSpanish(it) }) {
             for (index in 0 until servers.length()) {
                 val server = servers.optJSONArray(index) ?: continue
                 val label = server.optString(0)
@@ -672,7 +717,7 @@ internal object SoloLatinoPlayer {
                         SoloLatinoLink(
                             "$language [$label]",
                             json.optString("url"),
-                            SoloLatinoKind.MP4,
+                            SoloLatinoKind.EMBED,
                             referer = playerUrl,
                         ),
                     )
@@ -756,6 +801,39 @@ internal object SoloLatinoPlayer {
         }
         val fallback = list.optJSONArray("s") ?: return emptyMap()
         return mapOf("LAT" to fallback)
+    }
+
+    /** true si el servidor es de audio latino/espanol (no subtitulado). */
+    private fun isSpanish(name: String): Boolean {
+        val language = name.substringBefore('[').trim().uppercase()
+        if (language.contains("SUB")) return false
+        return language.contains("LAT") ||
+            language.contains("ESP") ||
+            language.contains("SPANISH") ||
+            language.contains("CASTELLANO")
+    }
+
+    /** true si el reproductor es Vidhide (se resuelve en el navegador). */
+    private fun isVidhide(name: String): Boolean {
+        val provider = name.lowercase()
+        return provider.contains("vidhide") || provider.contains("morencius")
+    }
+
+    /** true si el reproductor es Streamwish. */
+    private fun isStreamwish(name: String): Boolean =
+        name.lowercase().contains("streamwish")
+
+    /** Orden de preferencia de los reproductores externos. */
+    private fun providerPriority(name: String): Int {
+        val provider = name.substringAfter('[', name).substringBefore(']').lowercase()
+        return when {
+            provider.contains("vidhide") || provider.contains("morencius") -> 0
+            provider.contains("streamwish") -> 1
+            provider.contains("filemoon") -> 2
+            provider.contains("voe") -> 3
+            provider.contains("dood") -> 4
+            else -> 5
+        }
     }
 
     /** Convierte una url relativa del sitio en una url absoluta. */

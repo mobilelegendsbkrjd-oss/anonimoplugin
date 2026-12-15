@@ -1,5 +1,6 @@
 ﻿package com.anonimo00.pelisplushd
 
+import android.util.Base64
 import android.util.Log
 import com.anonimo00.shared.SearchHelper
 import com.lagradost.cloudstream3.Actor
@@ -17,6 +18,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrlNull
 import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
@@ -25,28 +27,35 @@ import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import org.json.JSONArray
 import org.jsoup.nodes.Element
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 
 /**
- * Proveedor de pelisplushd.la (peliculas, series y animes en espanol latino).
+ * Proveedor de PelisPlusHD (peliculas, series y animes en espanol latino).
  *
- * El sitio es muy simple: el catalogo, la ficha y los enlaces de los
- * reproductores estan todos en el HTML, sin cifrar ni API.
+ * El dominio `pelisplushd.la` y sus subdominios rotos quedan protegidos por
+ * Cloudflare y ya no sirven el catalogo de forma estable. El sitio actual,
+ * `pelisplushd1.ws`, publica el mismo catalogo y los reproductores sin reto
+ * anti-bot, por lo que se usa como origen principal.
  *
- *  - Catalogo: `/peliculas`, `/series`, `/animes` (+ `/estrenos`, `/populares`).
+ * La plantilla actual tiene estas rutas:
+ *
+ *  - Catalogo: `/peliculas`, `/series`, `/peliculas/estrenos`, `/genero/...`.
  *  - Busqueda: `/search?s=`.
- *  - Ficha: `/pelicula/<slug>`, `/serie/<slug>`, `/anime/<slug>`.
- *  - Episodios: `/serie/<slug>/temporada/N/capitulo/M`.
- *  - Reproductor: los servidores estan en `ul.TbVideoNv li` y sus URLs en
- *    `li[data-url]` (fichas de pelicula) o en `#link_url span[url]`
- *    (fichas de episodio).
+ *  - Ficha: `/pelicula/<slug>` o `/serie/<slug>`.
+ *  - Temporadas: `/temporada/<slug>-<season>/`.
+ *  - Episodios: `/episodio/<slug>-<season>x<episode>/`.
+ *  - Reproductores: `li[data-server]`, con una URL codificada en base64.
  */
 class PelisPlusHDProvider : MainAPI() {
-    override var mainUrl = "https://pelisplushd.la"
+    override var mainUrl = "https://pelisplushd1.ws"
     override var name = "PelisPlusHD"
     override var lang = "es"
     override val hasMainPage = true
@@ -71,7 +80,8 @@ class PelisPlusHDProvider : MainAPI() {
         "peliculas" to "Peliculas",
         "peliculas/estrenos" to "Peliculas estrenos",
         "series" to "Series",
-        "animes" to "Animes",
+        "genero/anime" to "Anime",
+        "genero/dorama" to "Doramas",
     )
 
     // ---------- helpers ----------
@@ -80,7 +90,15 @@ class PelisPlusHDProvider : MainAPI() {
     private fun urlType(url: String): TvType = when {
         url.contains("/pelicula/") -> TvType.Movie
         url.contains("/anime/") -> TvType.Anime
-        else -> TvType.TvSeries
+        url.contains("/serie/") -> TvType.TvSeries
+        else -> TvType.Movie
+    }
+
+    /** Resuelve URLs relativas y direcciones que empiezan por `//`. */
+    private fun absoluteUrl(url: String): String = when {
+        url.startsWith("//") -> "https:$url"
+        url.startsWith("/") -> "$mainUrl$url"
+        else -> url
     }
 
     /** La nota del sitio viene como "7.6/10". */
@@ -90,38 +108,52 @@ class PelisPlusHDProvider : MainAPI() {
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val link = this.selectFirst("a.Posters-link")?.attr("href")?.takeIf { it.isNotBlank() } ?: return null
-        val title = this.selectFirst("div.listing-content > p")?.text()?.trim()
-            ?: this.selectFirst("img.Posters-img")?.attr("alt")?.trim()
-                ?.removePrefix("VER ")
-                ?.substringBefore(" Online Gratis HD")
+        val link = this.selectFirst("a[href]")?.attr("href")
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::absoluteUrl)
+            ?: return null
+        if (link.contains("/genero/") || link.contains("/buscar/")) return null
+
+        val title = this.selectFirst(".item-detail p")?.text()?.trim()
+            ?: this.selectFirst("img.poster")?.attr("alt")?.trim()
+                ?.removePrefix("Poster ")
                 ?.trim()
             ?: return null
-        val poster = this.selectFirst("img.Posters-img")?.attr("src")
-        val score = this.selectFirst("div.stars .rating span")?.text()?.trim()?.toScore()
+        val poster = this.selectFirst("img.poster")?.attr("src")?.let(::absoluteUrl)
+        val year = this.selectFirst("span.year")?.text()?.trim()?.toIntOrNull()
+        val score = this.selectFirst(".card-hover-rating")?.text()?.trim()?.toScore()
         val type = urlType(link)
         return when (type) {
             TvType.TvSeries -> newTvSeriesSearchResponse(title, link, type) {
                 this.posterUrl = fixUrlNull(poster)
+                this.year = year
+                this.score = score
+            }
+
+            TvType.Anime -> newAnimeSearchResponse(title, link, type) {
+                this.posterUrl = fixUrlNull(poster)
+                this.year = year
                 this.score = score
             }
 
             else -> newMovieSearchResponse(title, link, type) {
                 this.posterUrl = fixUrlNull(poster)
+                this.year = year
                 this.score = score
             }
         }
     }
 
     private fun cards(document: Element): List<SearchResponse> =
-        document.select("a.Posters-link").mapNotNull { it.toSearchResult() }
+        document.select("div.movie-item").mapNotNull { it.toSearchResult() }
 
     // ---------- main page ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val separator = if (request.data.contains("?")) "&" else "?"
-        val document = app.get("$mainUrl/${request.data}${separator}page=$page").document
-        val hasNext = document.selectFirst("a[href*=\"?page=${page + 1}\"]") != null
+        val path = request.data.trim('/')
+        val url = if (page > 1) "$mainUrl/$path/page/$page" else "$mainUrl/$path"
+        val document = app.get(url).document
+        val hasNext = document.selectFirst("a[href*=\"/page/${page + 1}\"]") != null
         return newHomePageResponse(
             list = HomePageList(
                 name = request.name,
@@ -137,11 +169,11 @@ class PelisPlusHDProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> =
         SearchHelper.smartSearch(name, query) { searchPage(it, 1) }
 
-    /** Busqueda paginada: el sitio pagina el buscador con `?page=N`. */
+    /** La plantilla actual devuelve todos los resultados en una sola pagina. */
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         val list = if (page == 1) SearchHelper.smartSearch(name, query) { searchPage(it, 1) }
                    else searchPage(query, page)
-        return newSearchResponseList(list, list.size >= SEARCH_PAGE_SIZE)
+        return newSearchResponseList(list, hasNext = false)
     }
 
     private suspend fun searchPage(query: String, page: Int): List<SearchResponse> {
@@ -155,40 +187,44 @@ class PelisPlusHDProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val document = app.get(url).document
-        val title = document.selectFirst("h1")?.text()?.trim() ?: return null
-        val poster = document.selectFirst("img[src^=\"/poster/\"]")?.attr("src")
-        // La sinopsis es el bloque que va justo detras de la etiqueta "Sinopsis:".
-        val description = document.selectFirst("p.text-dark.font-size-13:containsOwn(Sinopsis)")
-            ?.nextElementSibling()
-            ?.text()
-            ?.trim()
-        val score = document.selectFirst("span.ion-md-star")?.text()?.trim()?.toScore()
-        val tags = document.select("a[href^=\"/generos/\"][title]").map { it.text().trim() }.distinct()
-
-        var year: Int? = null
-        val actors = mutableListOf<String>()
-        for (block in document.select("div.sectionDetail")) {
-            val label = block.selectFirst("span")?.text()?.trim().orEmpty()
-            when {
-                label.contains("Fecha de estreno") -> {
-                    year = Regex("\\d{4}").find(block.ownText())?.groupValues?.get(0)?.toIntOrNull()
-                }
-
-                label.contains("Actores") -> {
-                    actors += block.select("a").map { it.text().trim() }.filter { it.isNotBlank() }
-                }
+        val info = document.selectFirst(".backdrop-info")
+        val rawTitle = info?.selectFirst(".title span[itemprop=name]")?.text()?.trim()
+            ?: info?.selectFirst(".title")?.text()?.trim()
+            ?: document.selectFirst("h1")?.text()?.trim()
+            ?: return null
+        val title = rawTitle
+            .replace(Regex("""^Ver\s+(?:Pel[ií]cula|Serie)\s+""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val poster = info?.selectFirst(".poster img")?.attr("src")?.let(::absoluteUrl)
+        val description = info?.selectFirst(".description p")?.text()?.trim()
+            ?: info?.selectFirst(".description")?.text()?.trim()
+        val year = info?.selectFirst("[itemprop=datePublished]")?.text()?.trim()?.toIntOrNull()
+        val tags = info?.select("a[href*='/genero/'] [itemprop=genre]")
+            ?.map { it.text().trim().trimEnd(',') }
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            .orEmpty()
+        val score = info?.selectFirst(".score-rating")?.text()?.trim()?.toScore()
+        val actors = info?.select(".info-list li")
+            ?.firstOrNull {
+                it.selectFirst("strong")?.text()?.trim()
+                    ?.startsWith("Actores", ignoreCase = true) == true
             }
-        }
+            ?.select("a")
+            ?.map { it.text().trim().trimEnd(',') }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
 
-        val episodes = document.select("a.btn[href*=\"/temporada/\"][href*=\"/capitulo/\"]").mapIndexed { index, link ->
-            val href = link.attr("href")
-            val season = Regex("/temporada/(\\d+)").find(href)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-            val episode = Regex("/capitulo/(\\d+)").find(href)?.groupValues?.get(1)?.toIntOrNull()
-                ?: (index + 1)
-            newEpisode(href) {
-                this.name = link.text().trim()
-                this.season = season
-                this.episode = episode
+        val parsedEpisodes = if (url.contains("/serie/")) {
+            parseEpisodes(document)
+        } else {
+            emptyList()
+        }
+        val episodes = parsedEpisodes.map { episode ->
+            newEpisode(episode.url) {
+                this.name = episode.name
+                this.season = episode.season
+                this.episode = episode.episode
             }
         }
 
@@ -213,9 +249,54 @@ class PelisPlusHDProvider : MainAPI() {
         }
     }
 
-    companion object {
-        /** Numero de resultados por pagina del buscador. */
-        private const val SEARCH_PAGE_SIZE = 24
+    /** Datos minimos de un capitulo. */
+    private data class ParsedEpisode(
+        val url: String,
+        val name: String,
+        val season: Int,
+        val episode: Int,
+    )
+
+    /**
+     * Lee los capitulos. La ficha de una serie solo enlaza sus temporadas;
+     * cada pagina de temporada contiene los capitulos de esa temporada.
+     */
+    private suspend fun parseEpisodes(document: Element): List<ParsedEpisode> {
+        val result = LinkedHashMap<String, ParsedEpisode>()
+
+        // Formato anterior: la ficha incluia directamente los capitulos.
+        for (link in document.select("a[href*='/capitulo/']")) {
+            val url = absoluteUrl(link.attr("href"))
+            val season = Regex("""/temporada/(\d+)""").find(url)?.groupValues?.get(1)
+                ?.toIntOrNull() ?: 1
+            val episode = Regex("""/capitulo/(\d+)""").find(url)?.groupValues?.get(1)
+                ?.toIntOrNull() ?: 1
+            result.putIfAbsent(url, ParsedEpisode(url, link.text().trim(), season, episode))
+        }
+
+        val seasonUrls = document.select(".backdrop-info a[href*='/temporada/'], .item-season a[href*='/temporada/']")
+            .map { absoluteUrl(it.attr("href")) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        for (seasonUrl in seasonUrls) {
+            val seasonDocument = runCatching { app.get(seasonUrl).document }.getOrNull() ?: continue
+            for (link in seasonDocument.select("a[href*='/episodio/']")) {
+                val url = absoluteUrl(link.attr("href"))
+                val match = Regex("""-(\d+)x(\d+)(?:/|$)""").find(url)
+                val season = match?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""\b(\d+)x\d+\b""").find(link.text())?.groupValues?.get(1)?.toIntOrNull()
+                    ?: 1
+                val episode = match?.groupValues?.get(2)?.toIntOrNull()
+                    ?: Regex("""\b\d+x(\d+)\b""").find(link.text())?.groupValues?.get(1)?.toIntOrNull()
+                    ?: 1
+                val name = link.text().trim()
+                    .replace(Regex("""\s+\d+x\d+$""", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                    .ifBlank { "Episodio $episode" }
+                result.putIfAbsent(url, ParsedEpisode(url, name, season, episode))
+            }
+        }
+        return result.values.toList()
     }
 
     // ---------- links ----------
@@ -227,52 +308,147 @@ class PelisPlusHDProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val document = app.get(data).document
-        val names = document.select("ul.TbVideoNv li").map { it.text().trim() }
-
-        // En las peliculas las URLs van en el propio <li> y en los episodios
-        // en un bloque aparte, asi que se recogen las dos formas.
         val links = LinkedHashMap<String, String>()
+
+        // Plantilla actual: cada grupo tiene su idioma y una o mas opciones.
+        for (group in document.select("li.tab-video-item")) {
+            val groupName = group.selectFirst(".tab-item-name")?.text()?.trim()
+                ?.substringBefore("Calidad")?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: "Server"
+            for (item in group.select("li[data-server]")) {
+                val encoded = item.attr("data-server")
+                val decoded = decodeServer(encoded) ?: continue
+                links.putIfAbsent(decoded, groupName)
+            }
+        }
+
+        // Plantilla anterior: URLs planas en el <li> o en #link_url.
+        val oldNames = document.select("ul.TbVideoNv li").map { it.text().trim() }
         document.select("ul.TbVideoNv li[data-url]").forEachIndexed { index, item ->
             val url = item.attr("data-url")
-            if (url.isNotBlank()) links.putIfAbsent(url, names.getOrElse(index) { "Server" })
+            if (url.isNotBlank()) links.putIfAbsent(url, oldNames.getOrElse(index) { "Server" })
         }
         document.select("#link_url span[url]").forEachIndexed { index, item ->
             val url = item.attr("url")
-            if (url.isNotBlank()) links.putIfAbsent(url, names.getOrElse(index) { "Server" })
+            if (url.isNotBlank()) links.putIfAbsent(url, oldNames.getOrElse(index) { "Server" })
         }
+
         if (links.isEmpty()) {
             Log.w(name, "La pagina $data no tiene ningun reproductor")
             return false
         }
 
         var emitted = 0
-        // Se cuenta lo que se le pasa a la app: un extractor puede casar con
-        // la url y no entregar ningun enlace.
         val linkCallback: (ExtractorLink) -> Unit = { link ->
             emitted++
             callback(link)
         }
 
-        for ((url, name) in links) {
-            // Los reproductores (Voe, Streamwish, Vidhide, Vidara...) los
-            // resuelve el extractor que CloudStream ya trae.
-            // loadExtractor devuelve false cuando ningun extractor sabe
-            // resolver esa url.
-            val loaded = try {
-                loadExtractor(url, data, subtitleCallback, linkCallback)
+        for ((rawUrl, serverName) in links) {
+            val url = unwrapNupload(rawUrl)
+            try {
+                if (url.contains("nupload.my/watch/")) {
+                    val source = resolveNupload(url)
+                    if (source != null) {
+                        linkCallback.invoke(
+                            newExtractorLink(serverName, serverName, source, ExtractorLinkType.M3U8) {
+                                this.referer = "https://nupload.my/"
+                                this.headers = mapOf("Referer" to "https://nupload.my/")
+                            }
+                        )
+                        continue
+                    }
+                }
+
+                // Los reproductores (Voe, Streamwish, Vidhide, Vidara...) los
+                // resuelve el extractor que CloudStream ya trae.
+                val loaded = loadExtractor(url, data, subtitleCallback, linkCallback)
+                if (!loaded) {
+                    Log.w(name, "Ningun extractor pudo resolver el reproductor $url ($serverName)")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(name, "Fallo al resolver el reproductor $url: ${e.message}")
-                false
-            }
-            if (!loaded) {
-                Log.w(name, "Ningun extractor pudo resolver el reproductor $url ($name)")
             }
         }
         if (emitted == 0) {
             Log.w(name, "No se obtuvo ningun enlace para $data")
         }
         return emitted > 0
+    }
+
+    /** Decodifica el valor base64 de `data-server`. */
+    private fun decodeServer(encoded: String): String? = runCatching {
+        String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+            .trim()
+            .takeIf { it.startsWith("http") }
+    }.getOrNull()
+
+    /**
+     * `nupload.my/iframe/?url=...` solo envuelve al reproductor real. Se
+     * devuelve el destino original para que CloudStream lo extraiga.
+     */
+    private fun unwrapNupload(url: String): String {
+        if (!url.contains("nupload.my/iframe/")) return url
+        val query = runCatching { URI(url).rawQuery }.getOrNull() ?: return url
+        val encoded = query.split('&')
+            .firstOrNull { it.startsWith("url=") }
+            ?.substringAfter('=')
+            ?: return url
+        return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(url)
+    }
+
+    /**
+     * Resuelve el reproductor directo de Nuupload.
+     *
+     * La pagina codifica la URL de la playlist y un token de sesion en dos
+     * scripts. Al decodificarlos se obtiene la playlist HLS que exige el
+     * referer `https://nupload.my/`.
+     */
+    private suspend fun resolveNupload(url: String): String? {
+        val html = app.get(
+            url,
+            headers = mapOf("Referer" to "https://nupload.my/"),
+        ).text
+        val offset = NUUPLOAD_OFFSET_REGEX.find(html)?.groupValues?.get(1)?.toIntOrNull()
+            ?: return null
+        val values = NUUPLOAD_ARRAY_REGEX.findAll(html)
+            .mapNotNull { runCatching { JSONArray(it.groupValues[1]) }.getOrNull() }
+            .firstOrNull { array ->
+                array.length() > 0 && (0 until array.length()).all { index ->
+                    val value = array.optString(index)
+                    value.isNotBlank() && runCatching {
+                        String(Base64.decode(value, Base64.DEFAULT), Charsets.UTF_8)
+                            .filter(Char::isDigit)
+                            .isNotEmpty()
+                    }.getOrDefault(false)
+                }
+            }
+            ?: return null
+        val session = NUUPLOAD_SESSION_REGEX.find(html)?.groupValues?.get(1) ?: return null
+
+        val source = buildString {
+            for (index in 0 until values.length()) {
+                val decoded = runCatching {
+                    String(Base64.decode(values.optString(index), Base64.DEFAULT), Charsets.UTF_8)
+                }.getOrNull() ?: return null
+                val number = decoded.filter(Char::isDigit).take(9).toIntOrNull() ?: return null
+                append((number - offset).toChar())
+            }
+        }
+        if (!source.startsWith("http")) return null
+        val separator = if (source.contains('?')) '&' else '?'
+        return "$source${separator}s=$session"
+    }
+
+    companion object {
+        private const val SEARCH_PAGE_SIZE = 40
+        private val NUUPLOAD_ARRAY_REGEX = Regex("""var\s+\w+\s*=\s*(\[[^\]]+\]);""")
+        private val NUUPLOAD_OFFSET_REGEX = Regex(
+            """String\.fromCharCode\(parseInt\(atob\(value\)\.replace\(/\D/g,''\)\)\s*-\s*(\d+)\)""",
+        )
+        private val NUUPLOAD_SESSION_REGEX = Regex("""var\s+sesz\s*=\s*["']([^"']+)""")
     }
 }
