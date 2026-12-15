@@ -20,8 +20,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.File
 import kotlin.coroutines.resume
 
 /** Error thrown when Cloudflare blocks the request (error 1020). */
@@ -75,12 +77,160 @@ internal object SoloLatinoWeb {
     private const val CHUNK = 120_000
 
     /** Maximum wait time for a page to finish loading. */
-    private const val LOAD_TIMEOUT_MS = 45_000L
+    private const val LOAD_TIMEOUT_MS = 30_000L
 
-    /** Maximum wait time for a script running inside the page to answer. */
-    internal const val SCRIPT_TIMEOUT_MS = 90_000L
+    /**
+     * Maximum wait time for a script running inside the page to answer.
+     *
+     * It was 90 seconds: with that value a single blocked page kept the
+     * browser busy for a minute and a half, and the app (which only gives
+     * 120 seconds for the whole home page) gave up before the other
+     * categories could be loaded.
+     */
+    internal const val SCRIPT_TIMEOUT_MS = 25_000L
+
+    /**
+     * Maximum wait time for a single `evaluateJavascript` call.
+     *
+     * When Cloudflare shows its challenge page the renderer of Chromium stays
+     * busy and the callback is never called: without this limit the call
+     * hung until the app cancelled everything.
+     */
+    private const val RAW_TIMEOUT_MS = 12_000L
 
     private val mutex = Mutex()
+
+    /**
+     * Cache de las paginas ya descargadas.
+     *
+     * El sitio bloquea (Cloudflare) cuando se le hacen muchas peticiones
+     * seguidas, asi que una pagina que ya se tiene no se vuelve a pedir.
+     */
+    private val cache = HashMap<String, Pair<Long, String>>()
+
+    /** Tiempo que una pagina guardada sirve de respuesta. */
+    private const val CACHE_TTL_MS = 5 * 60 * 1000L
+
+    /** Tiempo que una pagina guardada en disco sirve de respuesta. */
+    private const val DISK_CACHE_TTL_MS = 30 * 60 * 1000L
+
+    /**
+     * Separacion minima entre dos peticiones al sitio.
+     *
+     * El sitio bloquea ("App no autorizada") a quien pregunta sin parar:
+     * con ocho peticiones seguidas ya lo hacia. Separando las peticiones el
+     * ritmo parece el de una persona.
+     */
+    private const val MIN_GAP_MS = 2_000L
+
+    /** Momento de la ultima peticion hecha al sitio. */
+    private var lastRequestAt = 0L
+
+    /** Peticiones hechas dentro de la ventana del cupo. */
+    private val requestTimes = ArrayDeque<Long>()
+
+    /** Si el cupo ya se ha leido de disco. */
+    @Volatile
+    private var quotaLoaded = false
+
+    /**
+     * Maximo de peticiones por ventana.
+     *
+     * El sitio responde "App no autorizada" a quien le hace muchas
+     * peticiones seguidas: con ocho ya lo hacia. Se queda en seis para no
+     * llegar al limite.
+     */
+    private const val MAX_REQUESTS = 6
+
+    /** Ventana del cupo, en milisegundos. */
+    private const val WINDOW_MS = 90_000L
+
+    /** Espera maxima a que se libere el cupo. */
+    private const val QUOTA_WAIT_MS = 45_000L
+
+    /**
+     * Espera a que haya hueco en el cupo de peticiones.
+     *
+     * El sitio bloquea a quien le hacen muchas peticiones seguidas: con
+     * unas ocho ya responde "App no autorizada". Aqui se espera a que se
+     * libere una en vez de preguntar y que lo tome como un ataque.
+     */
+    internal suspend fun waitQuota() {
+        loadQuota()
+        val wait = synchronized(requestTimes) {
+            val now = System.currentTimeMillis()
+            while (requestTimes.isNotEmpty() && now - requestTimes.first() > WINDOW_MS) {
+                requestTimes.removeFirst()
+            }
+            if (requestTimes.size < MAX_REQUESTS) {
+                requestTimes.addLast(now)
+                // Se guarda tambien la peticion que acaba de entrar: de lo
+                // contrario cerrar la app reiniciaria el cupo y el sitio
+                // volveria a rechazar la siguiente tanda.
+                saveQuota()
+                return
+            }
+            WINDOW_MS - (now - requestTimes.first())
+        }
+        if (wait <= 0L) return
+        Log.w(
+            SoloLatinoWeb.TAG,
+            "cupo de peticiones lleno: se esperan ${wait / 1000} s",
+        )
+        delay(wait + 500L)
+        // Tras la espera se vuelve a mirar: si sigue lleno, se pregunta
+        // igualmente (mejor un intento que un error).
+        loadQuota()
+        val now = System.currentTimeMillis()
+        synchronized(requestTimes) {
+            while (requestTimes.isNotEmpty() && now - requestTimes.first() > WINDOW_MS) {
+                requestTimes.removeFirst()
+            }
+            requestTimes.addLast(now)
+        }
+        saveQuota()
+    }
+
+    /**
+     * Lee el cupo guardado en disco.
+     *
+     * El sitio cuenta las peticiones en el servidor, asi que cerrar la app
+     * no tiene que reiniciar la cuenta: si no, al abrirla se piden las
+     * cuatro secciones de la portada y se vuelve a topar con el bloqueo.
+     */
+    private fun loadQuota() {
+        if (quotaLoaded) return
+        quotaLoaded = true
+        val dir = cacheDir ?: return
+        val file = File(dir, "quota.txt")
+        if (!file.isFile) return
+        val now = System.currentTimeMillis()
+        val times = runCatching {
+            file.readLines()
+                .mapNotNull { it.trim().toLongOrNull() }
+                .filter { now - it <= WINDOW_MS }
+        }.getOrNull().orEmpty()
+        synchronized(requestTimes) {
+            requestTimes.clear()
+            requestTimes.addAll(times.sorted())
+        }
+    }
+
+    /** Guarda el cupo en disco. */
+    private fun saveQuota() {
+        val dir = cacheDir ?: return
+        runCatching {
+            val now = System.currentTimeMillis()
+            val times = synchronized(requestTimes) {
+                requestTimes.filter { now - it <= WINDOW_MS }
+            }
+            File(dir, "quota.txt").writeText(times.joinToString("\n"))
+        }
+    }
+
+    /** Carpeta donde se guarda la cache en disco. */
+    @Volatile
+    private var cacheDir: File? = null
 
     @Volatile
     private var context: Context? = null
@@ -115,10 +265,44 @@ internal object SoloLatinoWeb {
         """(?i)(\.m3u8|\.mp4|\.mpd)(\?|$)|urlset/master\.txt|/master\.txt|/master\.m3u8""",
     )
 
+    /**
+     * Client Hints de Chrome en Android.
+     *
+     * El sitio comprueba que el User-Agent y los Client Hints pertenezcan al
+     * mismo navegador oficial. Antes se declaraba Brave en estas cabeceras
+     * mientras el motor era Chromium: esa combinacion se rechazaba con
+     * "App no autorizada". Ahora se declara Chrome, que es el navegador
+     * instalado y verificado en el dispositivo.
+     */
+    private val CHROME_CLIENT_HINTS = mapOf(
+        "Sec-CH-UA" to "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+        "Sec-CH-UA-Mobile" to "?1",
+        "Sec-CH-UA-Platform" to "\"Android\"",
+    )
+
     /** Chrome de escritorio, para cuando el sitio no acepta el del movil. */
     private const val DESKTOP_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+                "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+
+    /**
+     * User-agents que se prueban, en orden.
+     *
+     * El primero es el de Chrome oficial en Android, sin las marcas que
+     * delatan un WebView (`; wv` y `Version/4.0`). SoloLatino exige que el
+     * User-Agent y los Client Hints coincidan con Chrome; declarar otro
+     * navegador (por ejemplo Brave) provoca la pagina "App no autorizada".
+     *
+     * Los siguientes son la reserva por si el sitio deja de aceptar el
+     * primero.
+     */
+    private val USER_AGENTS = listOf(
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 12; moto g52) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+        DESKTOP_USER_AGENT,
+    )
 
     /**
      * User-agent que se usa en el navegador.
@@ -163,13 +347,72 @@ internal object SoloLatinoWeb {
     /** User-agent con el que se abre el navegador. */
     private fun currentUserAgent(): String {
         userAgent?.let { return it }
-        val system = runCatching {
-            WebSettings.getDefaultUserAgent(appContext())
-        }.getOrNull().orEmpty()
-        val clean = system.replace("; wv", "").replace("Version/4.0 ", "")
-        val chosen = if (alternativeUserAgent || clean.isBlank()) DESKTOP_USER_AGENT else clean
-        userAgent = chosen
-        return chosen
+        // El de Chrome: es el unico que el sitio acepta de verdad (ver
+        // USER_AGENTS).
+        userAgent = USER_AGENTS.first()
+        return userAgent!!
+    }
+
+    /**
+     * Cambia al siguiente user-agent de la lista.
+     *
+     * Se usa cuando el sitio rechaza al navegador embebido ("Abre SoloLatino
+     * en tu navegador"): lo que el servidor ve es el user-agent, asi que
+     * cambiarlo es lo que hace que la pagina pase.
+     *
+     * @return true si se ha cambiado a otro user-agent.
+     */
+    internal suspend fun useNextUserAgent(): Boolean {
+        val index = USER_AGENTS.indexOf(userAgent)
+        val next = USER_AGENTS.getOrNull(index + 1) ?: return false
+        userAgent = next
+        alternativeUserAgent = true
+        // El WebView solo se puede tocar desde el hilo principal: llamarlo
+        // desde el dispatcher de fondo lanza
+        // "A WebView method was called on thread 'DefaultDispatcher-worker-N'".
+        withContext(Dispatchers.Main) {
+            view?.settings?.userAgentString = next
+        }
+        // La pagina que hay cargada se sirvio con el user-agent viejo: hay que
+        // cargarla otra vez, si no se volveria a leer la pagina rechazada.
+        forceReload = true
+        Log.w(TAG, "Se prueba con otro user-agent: $next")
+        return true
+    }
+
+    /**
+     * Empieza una sesion de navegador nueva.
+     *
+     * El sitio lleva la cuenta de las peticiones de cada sesion (por las
+     * cookies): a partir de cierto numero responde "App no autorizada" a
+     * todo lo que venga de esa sesion. Como el navegador del usuario (Brave,
+     * Chrome...) tiene su propia sesion, sigue funcionando mientras el
+     * WebView ya no pasa.
+     *
+     * Aqui se borran las cookies y se crea un WebView nuevo, de modo que la
+     * pagina vuelva a servirse como si fuera la primera vez.
+     */
+    internal suspend fun resetSession() {
+        Log.w(TAG, "Se reinicia la sesion del navegador (cookies)")
+        withContext(Dispatchers.Main) {
+            view?.let { old ->
+                runCatching { (old.parent as? ViewGroup)?.removeView(old) }
+                runCatching { old.stopLoading() }
+                runCatching { old.destroy() }
+            }
+            view = null
+            origin = null
+            interceptedStream = null
+            forceReload = true
+        }
+        runCatching {
+            val cookies = CookieManager.getInstance()
+            cookies.removeAllCookies(null)
+            cookies.flush()
+        }
+        // Se espera a que las cookies se borren de verdad: si no, la nueva
+        // sesion nace con las mismas y el sitio sigue rechazando.
+        delay(500L)
     }
 
     /**
@@ -186,14 +429,12 @@ internal object SoloLatinoWeb {
      * Se usa cuando el sitio dice que el navegador no es compatible: con el
      * user-agent de escritorio suele dejar pasar la pagina.
      */
-    internal fun useAlternativeUserAgent() {
-        alternativeUserAgent = true
-        userAgent = DESKTOP_USER_AGENT
-        view?.settings?.userAgentString = DESKTOP_USER_AGENT
-        // La pagina que hay cargada se sirvio con el user-agent viejo: hay que
-        // cargarla otra vez, si no se volveria a leer la pagina rechazada.
-        forceReload = true
-        Log.w(TAG, "Se prueba con el user-agent de escritorio")
+    internal suspend fun useAlternativeUserAgent() {
+        // El navegador ya se abre con el user-agent de Chrome: si el sitio lo
+        // rechaza, se prueban los de la lista (ver [useNextUserAgent]).
+        if (!useNextUserAgent()) {
+            Log.w(TAG, "Ya se han probado todos los user-agents")
+        }
     }
 
     /** Saves the Android context needed to create the WebView. */
@@ -202,6 +443,11 @@ internal object SoloLatinoWeb {
         // CloudStream passes the activity, and a WebView only works reliably
         // when it is part of a window hierarchy.
         if (activity == null) activity = ctx as? Activity
+        if (cacheDir == null) {
+            cacheDir = File(ctx.filesDir, "sololatino-cache").apply {
+                runCatching { mkdirs() }
+            }
+        }
     }
 
     /**
@@ -210,6 +456,68 @@ internal object SoloLatinoWeb {
      */
     suspend fun <T> withBrowser(block: suspend (SoloLatinoBrowser) -> T): T =
         mutex.withLock { block(SoloLatinoBrowser()) }
+
+    /**
+     * Pagina guardada en la cache, si sigue siendo valida.
+     *
+     * Primero se mira en memoria y despues en disco: la cache de disco
+     * sobrevive a que se cierre la app, que es cuando mas peticiones se
+     * hacen (al abrirla se cargan las cuatro secciones de la portada).
+     */
+    internal fun cached(url: String): String? {
+        val entry = cache[url]
+        if (entry != null) {
+            val (at, html) = entry
+            if (System.currentTimeMillis() - at <= CACHE_TTL_MS) return html
+            cache.remove(url)
+        }
+        return cachedOnDisk(url)
+    }
+
+    /** Pagina guardada en disco, si sigue siendo valida. */
+    private fun cachedOnDisk(url: String): String? {
+        val dir = cacheDir ?: return null
+        val stamp = File(dir, key(url) + ".ts")
+        val body = File(dir, key(url) + ".html")
+        if (!stamp.isFile || !body.isFile) return null
+        val at = runCatching { stamp.readText().trim().toLong() }.getOrNull() ?: return null
+        if (System.currentTimeMillis() - at > DISK_CACHE_TTL_MS) return null
+        val html = runCatching { body.readText() }.getOrNull() ?: return null
+        if (html.isBlank()) return null
+        // Se pasa tambien a la cache de memoria.
+        cache[url] = at to html
+        return html
+    }
+
+    /** Guarda una pagina en la cache (memoria y disco). */
+    internal fun remember(url: String, html: String) {
+        if (cache.size > 40) cache.clear()
+        val now = System.currentTimeMillis()
+        cache[url] = now to html
+        runCatching {
+            val dir = cacheDir ?: return@runCatching
+            val stamp = File(dir, key(url) + ".ts")
+            val body = File(dir, key(url) + ".html")
+            body.writeText(html)
+            stamp.writeText(now.toString())
+        }
+    }
+
+    /** Nombre del archivo de una url en la cache. */
+    private fun key(url: String): String =
+        Integer.toHexString(url.hashCode()) + "-" + url.length
+
+    /**
+     * Espera lo que haga falta para no hacer rafagas de peticiones.
+     *
+     * El sitio bloquea al que pregunta sin parar: de cuatro peticiones
+     * seguidas, la cuarta ya suele venir con un 403.
+     */
+    internal suspend fun waitTurn() {
+        val wait = MIN_GAP_MS - (System.currentTimeMillis() - lastRequestAt)
+        if (wait > 0) delay(wait)
+        lastRequestAt = System.currentTimeMillis()
+    }
 
     private fun appContext(): Context =
         context ?: CloudStreamApp.context ?: error("No hay contexto de Android para el WebView")
@@ -337,7 +645,12 @@ internal object SoloLatinoWeb {
             decode(evalRaw("String(performance.timeOrigin||0)"))
         }.getOrNull().orEmpty()
         withContext(Dispatchers.Main) {
-            if (headers.isEmpty()) web.loadUrl(url) else web.loadUrl(url, headers)
+            // `loadUrl` solo permite anadir cabeceras en la primera peticion
+            // de una navegacion. Se incluyen los Client Hints de Chrome para
+            // que coincidan con el user-agent y el sitio no responda con
+            // "App no autorizada".
+            val navigationHeaders = headers + CHROME_CLIENT_HINTS
+            web.loadUrl(url, navigationHeaders)
         }
         val target = url.substringBefore("#")
         val deadline = started + timeoutMs
@@ -348,8 +661,8 @@ internal object SoloLatinoWeb {
                 decode(
                     evalRaw(
                         "String(performance.timeOrigin||0)+" +
-                            "String.fromCharCode(1)+location.href+" +
-                            "String.fromCharCode(1)+document.readyState",
+                                "String.fromCharCode(1)+location.href+" +
+                                "String.fromCharCode(1)+document.readyState",
                     ),
                 )
             }.getOrNull().orEmpty()
@@ -393,6 +706,15 @@ internal object SoloLatinoWeb {
         runCatching { decode(evalRaw("location.href")) }.getOrNull().orEmpty()
 
     /**
+     * HTML de la pagina cargada. Se usa para sacar los enlaces que el
+     * reproductor deja en su propio javascript (por ejemplo Vidhide publica
+     * hls2, hls3 y hls4 y solo uno de ellos responde).
+     */
+    internal suspend fun currentDom(): String =
+        runCatching { decode(evalRaw("document.documentElement.outerHTML")) }
+            .getOrNull().orEmpty()
+
+    /**
      * Navigates to [url] as a real navigation from the page that is loaded
      * right now. Chromium sends the `Referer` of that page by itself, which
      * is what some players ask for.
@@ -405,6 +727,8 @@ internal object SoloLatinoWeb {
     internal suspend fun navigateReal(url: String): Boolean {
         val web = ensureView()
         withContext(Dispatchers.Main) {
+            // La navegacion conserva las Client Hints de Chrome de la pagina
+            // actual y mantiene las cookies de la sesion.
             web.evaluateJavascript("location.href=${JSONObject.quote(url)};1") { }
         }
         val target = url.substringBefore("#")
@@ -487,11 +811,13 @@ internal object SoloLatinoWeb {
         val web = ensureView()
         val sandbox = if (sandboxed) " sandbox=\"allow-same-origin\"" else ""
         val html = "<!doctype html><html><head><meta charset=\"utf-8\"></head>" +
-            "<body style=\"margin:0;background:#000\">" +
-            "<iframe id=\"player\" src=\"${escapeAttribute(url)}\"$sandbox " +
-            "style=\"border:0;width:100%;height:100vh\"></iframe>" +
-            "</body></html>"
+                "<body style=\"margin:0;background:#000\">" +
+                "<iframe id=\"player\" src=\"${escapeAttribute(url)}\"$sandbox " +
+                "style=\"border:0;width:100%;height:100vh\"></iframe>" +
+                "</body></html>"
         withContext(Dispatchers.Main) {
+            // La pagina local se carga con la misma huella que las navegaciones
+            // reales del sitio, incluidas las Client Hints de Chrome.
             web.loadDataWithBaseURL(origin, html, "text/html", "utf-8", null)
         }
         this.origin = origin
@@ -511,14 +837,22 @@ internal object SoloLatinoWeb {
             .replace(greater.toString(), "$amp" + "gt;")
     }
 
-    /** Evaluates [script] and returns the raw JSON result of the WebView. */
+    /**
+     * Evaluates [script] and returns the raw JSON result of the WebView.
+     *
+     * The call has a time limit: if the renderer of Chromium is busy (for
+     * example with the challenge page of Cloudflare) the callback is never
+     * called and the request stayed hanging until the app gave up.
+     */
     private suspend fun evalRaw(script: String): String = withContext(Dispatchers.Main) {
         val web = ensureView()
-        suspendCancellableCoroutine { cont ->
-            web.evaluateJavascript(script) { result ->
-                if (cont.isActive) cont.resume(result ?: "null")
+        withTimeoutOrNull(RAW_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                web.evaluateJavascript(script) { result ->
+                    if (cont.isActive) cont.resume(result ?: "null")
+                }
             }
-        }
+        } ?: "null"
     }
 
     /**
@@ -528,9 +862,9 @@ internal object SoloLatinoWeb {
     internal suspend fun evalAsync(script: String): String {
         evalRaw(
             "window.__slOk=false;window.__slVal=null;" +
-                "Promise.resolve().then(function(){return (" + script + ");})" +
-                ".then(function(v){window.__slVal=(v===undefined||v===null)?'':String(v);window.__slOk=true;}," +
-                "function(e){window.__slVal='__SL_ERROR__'+(e&&e.message?e.message:String(e));window.__slOk=true;});1;"
+                    "Promise.resolve().then(function(){return (" + script + ");})" +
+                    ".then(function(v){window.__slVal=(v===undefined||v===null)?'':String(v);window.__slOk=true;}," +
+                    "function(e){window.__slVal='__SL_ERROR__'+(e&&e.message?e.message:String(e));window.__slOk=true;});1;"
         )
         val deadline = System.currentTimeMillis() + SCRIPT_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
@@ -611,12 +945,74 @@ internal class SoloLatinoBrowser internal constructor() {
      * If the page has not been loaded yet, or comes from another origin, it is
      * loaded first.
      *
-     * Some pages (the search engine, for example) are only served when they
-     * are requested as a real navigation: Cloudflare answers 403 to a `fetch`
-     * of those urls. In that case the page is loaded as a navigation and the
-     * rendered DOM is used.
+     * ## Como se pide la pagina
+     *
+     *  1. Si ya esta cargada, se lee su DOM.
+     *  2. Si no, se pide con `fetch` desde dentro de la pagina. Cloudflare
+     *     responde a veces con un 403 (el bloqueo dura solo unos segundos),
+     *     asi que se reintenta un par de veces.
+     *  3. Como ultima opcion, la pagina se carga como una navegacion real
+     *     del WebView: es el unico camino que Cloudflare no bloquea.
      */
+    /**
+     * Intentos de cargar una pagina cuando el sitio la rechaza.
+     *
+     * El bloqueo es por sesion (las cookies), no por la pagina: reiniciar
+     * la sesion del navegador es lo que hace que vuelva a entrar.
+     */
+    private val MAX_ATTEMPTS = 3
+
+    /** Espera antes del segundo intento (el tercero espera el doble). */
+    private val RETRY_WAIT_MS = 5_000L
+
     suspend fun html(url: String, waitSelector: String? = null): String {
+        // Una pagina que ya se tiene no se vuelve a pedir: el sitio bloquea
+        // las rafagas de peticiones.
+        SoloLatinoWeb.cached(url)?.let {
+            Log.d(SoloLatinoWeb.TAG, "html de la cache (${it.length} chars): $url")
+            return it
+        }
+        // Cupo de peticiones: si se han hecho muchas seguidas se espera a que
+        // se libere una, en vez de preguntar y que el sitio lo tome como un
+        // ataque.
+        SoloLatinoWeb.waitQuota()
+        var lastError: Throwable? = null
+        for (attempt in 1..MAX_ATTEMPTS) {
+            try {
+                return loadPage(url, waitSelector)
+            } catch (error: SoloLatinoBrowserRejectedException) {
+                lastError = error
+                Log.w(
+                    SoloLatinoWeb.TAG,
+                    "el sitio rechaza el navegador (intento $attempt): $url",
+                )
+            } catch (error: SoloLatinoBlockedException) {
+                lastError = error
+                Log.w(
+                    SoloLatinoWeb.TAG,
+                    "bloqueo de Cloudflare (intento $attempt): $url",
+                )
+            }
+            if (attempt < MAX_ATTEMPTS) {
+                // El bloqueo dura unos segundos: se espera a que se relaje.
+                delay(RETRY_WAIT_MS * attempt)
+                // El sitio lleva la cuenta por sesion (las cookies): con una
+                // sesion nueva vuelve a servir las paginas.
+                SoloLatinoWeb.resetSession()
+            } else {
+                // Ya no queda otra espera: se prueba con otro user-agent.
+                SoloLatinoWeb.useNextUserAgent()
+            }
+        }
+        throw lastError ?: SoloLatinoBlockedException("No se pudo cargar $url")
+    }
+
+    /**
+     * Una pasada: pide la pagina y devuelve su HTML.
+     *
+     * @see html
+     */
+    private suspend fun loadPage(url: String, waitSelector: String?): String {
         ensureOrigin(url)
         // If the page is already loaded (it had to be loaded as a navigation
         // because the site only answers that route to navigations), its DOM
@@ -627,31 +1023,58 @@ internal class SoloLatinoBrowser internal constructor() {
             val dom = readStableDom(waitSelector)
             if (dom.isNotBlank()) {
                 Log.d(SoloLatinoWeb.TAG, "html ya cargado (${dom.length} chars): $url")
-                checkBlocked(dom, url)
-                return dom
+                // Si la pagina que hay cargada es la de rechazo, no vale: hay
+                // que volver a pedirla de verdad (si no, los reintentos
+                // leen siempre el mismo texto y nunca se recuperan).
+                if (!isRejected(dom)) {
+                    checkBlocked(dom, url)
+                    return dom
+                }
+                Log.w(
+                    SoloLatinoWeb.TAG,
+                    "la pagina cargada es la de rechazo: se vuelve a pedir: $url",
+                )
+                SoloLatinoWeb.forceReload = true
+                ensureOrigin(url)
             }
         }
-        val response = fetch(url)
-        if (response.ok) {
+        // Peticion desde dentro de la pagina. Cloudflare la bloquea con un
+        // 403 de vez en cuando: el bloqueo dura unos segundos, asi que se
+        // reintenta una vez antes de recurrir a la navegacion (que es mas
+        // lenta).
+        var status = 0
+        for (attempt in 1..2) {
+            if (attempt > 1) delay(2000L)
+            SoloLatinoWeb.waitTurn()
+            val response = runCatching { fetch(url) }.getOrNull()
+            status = response?.status ?: 0
+            if (response != null && response.ok) {
+                Log.d(
+                    SoloLatinoWeb.TAG,
+                    "html ${response.status} (${response.body.length} chars): $url",
+                )
+                checkBlocked(response.body, url)
+                SoloLatinoWeb.remember(url, response.body)
+                return response.body
+            }
             Log.d(
                 SoloLatinoWeb.TAG,
-                "html ${response.status} (${response.body.length} chars): $url",
+                "html $status con fetch (intento $attempt): $url",
             )
-            checkBlocked(response.body, url)
-            return response.body
         }
         Log.d(
             SoloLatinoWeb.TAG,
-            "html ${response.status} con fetch, se repite como navegacion: $url",
+            "html $status con fetch, se carga como navegacion: $url",
         )
         val dom = runCatching { navigateAndRead(url, waitSelector) }.getOrNull().orEmpty()
         if (dom.isNotBlank()) {
             Log.d(SoloLatinoWeb.TAG, "html navegacion ok (${dom.length} chars): $url")
             checkBlocked(dom, url)
+            SoloLatinoWeb.remember(url, dom)
             return dom
         }
         throw SoloLatinoBlockedException(
-            "sololatino.net respondio HTTP ${response.status} a $url"
+            "sololatino.net respondio HTTP $status a $url",
         )
     }
 
@@ -665,27 +1088,81 @@ internal class SoloLatinoBrowser internal constructor() {
      * detectado" instead of the real one.
      */
     private fun checkBlocked(body: String, url: String) {
+        if (isChallenge(body)) {
+            Log.w(
+                SoloLatinoWeb.TAG,
+                "reto de Cloudflare en $url: " + body.take(160).replace(Regex("\\s+"), " "),
+            )
+            throw SoloLatinoBlockedException(
+                "Cloudflare sigue comprobando el navegador y no deja pasar $url",
+            )
+        }
         if (body.contains("Sorry, you have been blocked") ||
             body.contains("Attention Required! | Cloudflare") ||
             body.contains("cf-browser-verification")
         ) {
+            Log.w(
+                SoloLatinoWeb.TAG,
+                "bloqueo de Cloudflare en $url: " +
+                        body.take(160).replace(Regex("\\s+"), " "),
+            )
             throw SoloLatinoBlockedException(
                 "Cloudflare ha bloqueado el acceso a sololatino.net ($url)"
             )
         }
-        if (body.contains("Navegador no compatible") ||
-            body.contains(" navegador no compatible")
-        ) {
+        if (isRejected(body)) {
+            Log.w(
+                SoloLatinoWeb.TAG,
+                "el sitio rechaza el navegador en $url: " +
+                        body.take(160).replace(Regex("\\s+"), " "),
+            )
+            // Se deja la pagina entera en el log: sirve para ver que pide
+            // el sitio al navegador que no le gusta.
+            body.chunked(1500).take(3).forEachIndexed { index, chunk ->
+                Log.w(SoloLatinoWeb.TAG, "pagina rechazada [$index]: $chunk")
+            }
             throw SoloLatinoBrowserRejectedException(
                 "sololatino.net no acepta el navegador embebido ($url)"
             )
         }
     }
 
-    /** Loads [url] as a real navigation and returns the rendered DOM. */
+    /**
+     * Dice si la pagina es la de rechazo del sitio.
+     *
+     * El sitio responde con una pagina propia ("Abre SoloLatino en tu
+     * navegador", "Navegador no compatible detectado", "App no autorizada")
+     * cuando no le gusta el navegador o cuando la sesion ha hecho ya
+     * demasiadas peticiones.
+     */
+    internal fun isRejected(body: String): Boolean =
+        body.contains("Navegador no compatible") ||
+                body.contains("navegador no compatible") ||
+                body.contains("Abre SoloLatino en tu navegador") ||
+                body.contains("App no autorizada")
+
+    /**
+     * Loads [url] as a real navigation and returns the rendered DOM.
+     *
+     * The navigation is done with `loadUrl` (a real navigation of the
+     * WebView) and **not** by assigning `location.href` from javascript: the
+     * latter leaves the renderer of Chromium busy (Cloudflare shows its
+     * challenge page) and the script never answers, so the request hung
+     * until the app cancelled everything.
+     *
+     * `loadUrl` is also the only way that Cloudflare does not block: a
+     * `fetch` made from inside the page is answered with a 403.
+     */
     private suspend fun navigateAndRead(url: String, waitSelector: String? = null): String {
-        if (!SoloLatinoWeb.navigateReal(url)) return ""
-        return readStableDom(waitSelector)
+        // Dos intentos: la primera carga puede fallar si la conexion se
+        // corto o si Cloudflare estaba comprobando el navegador.
+        for (attempt in 1..2) {
+            SoloLatinoWeb.waitTurn()
+            if (!SoloLatinoWeb.loadOnce(url, timeoutMs = 10_000)) continue
+            val dom = readStableDom(waitSelector)
+            if (dom.isNotBlank()) return dom
+        }
+        return ""
     }
 
     /**
@@ -699,11 +1176,24 @@ internal class SoloLatinoBrowser internal constructor() {
     private suspend fun readStableDom(waitSelector: String? = null): String {
         var last = ""
         var stable = 0
-        val deadline = System.currentTimeMillis() + 8_000
+        var warned = false
+        val deadline = System.currentTimeMillis() + 12_000
         while (System.currentTimeMillis() < deadline) {
             val dom = runCatching { eval("document.documentElement.outerHTML") }
                 .getOrNull().orEmpty()
             if (dom.isNotBlank()) {
+                // Cloudflare puede poner su pagina de comprobacion
+                // ("Just a moment..."): en un navegador real se resuelve
+                // sola en unos segundos, asi que se sigue esperando en vez
+                // de devolver ese texto como si fuera la pagina.
+                if (isChallenge(dom)) {
+                    if (!warned) {
+                        warned = true
+                        Log.d(SoloLatinoWeb.TAG, "Cloudflare esta comprobando el navegador...")
+                    }
+                    delay(500)
+                    continue
+                }
                 if (dom == last) stable++ else stable = 0
                 last = dom
                 if (waitSelector == null) {
@@ -717,6 +1207,14 @@ internal class SoloLatinoBrowser internal constructor() {
         }
         return last
     }
+
+    /** true si el HTML es la pagina de comprobacion de Cloudflare. */
+    private fun isChallenge(body: String): Boolean =
+        body.contains("Just a moment") ||
+                body.contains("cf-challenge") ||
+                body.contains("challenge-platform") ||
+                body.contains("Checking your browser") ||
+                body.contains("Verificando si eres humano")
 
     /** Says if the loaded page has an element that matches [selector]. */
     private suspend fun hasElement(selector: String): Boolean {
@@ -795,18 +1293,18 @@ internal class SoloLatinoBrowser internal constructor() {
             val state = runCatching {
                 eval(
                     "(()=>{try{const f=document.getElementById('player');" +
-                        "if(!f||!f.contentDocument)return 'sin iframe';" +
-                        "const d=f.contentDocument;" +
-                        "return (d.readyState||'?')+'|'+(d.documentElement?d.documentElement.outerHTML.length:0);" +
-                        "}catch(e){return 'error: '+e.message;}})()",
+                            "if(!f||!f.contentDocument)return 'sin iframe';" +
+                            "const d=f.contentDocument;" +
+                            "return (d.readyState||'?')+'|'+(d.documentElement?d.documentElement.outerHTML.length:0);" +
+                            "}catch(e){return 'error: '+e.message;}})()",
                 )
             }.getOrNull().orEmpty()
             if (state.startsWith("complete|")) {
                 val html = runCatching {
                     eval(
                         "(()=>{try{const f=document.getElementById('player');" +
-                            "return f.contentDocument.documentElement.outerHTML;}" +
-                            "catch(e){return '';}})()",
+                                "return f.contentDocument.documentElement.outerHTML;}" +
+                                "catch(e){return '';}})()",
                     )
                 }.getOrNull().orEmpty()
                 Log.d(

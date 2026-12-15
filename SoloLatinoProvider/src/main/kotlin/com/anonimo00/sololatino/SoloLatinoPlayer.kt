@@ -126,8 +126,8 @@ internal object SoloLatinoPlayer {
                 android.util.Log.d(
                     SoloLatinoWeb.TAG,
                     "resueltos ${web.links.size} enlaces en " +
-                        "${System.currentTimeMillis() - started} ms: " +
-                        web.links.joinToString { it.name },
+                            "${System.currentTimeMillis() - started} ms: " +
+                            web.links.joinToString { it.name },
                 )
                 return web.links
             }
@@ -283,7 +283,7 @@ internal object SoloLatinoPlayer {
             )
 
             server.type.equals("hls", true) || server.type.equals("m3u8", true) ||
-                absolute.endsWith(".m3u8") -> listOf(
+                    absolute.endsWith(".m3u8") -> listOf(
                 SoloLatinoLink(server.label, absolute, SoloLatinoKind.HLS, referer = pageUrl)
             )
 
@@ -362,7 +362,7 @@ internal object SoloLatinoPlayer {
             android.util.Log.w(
                 SoloLatinoWeb.TAG,
                 "El reproductor del sitio solo ofrece reproductores de terceros y sus ids " +
-                    "van desplazados un capitulo: no se usan",
+                        "van desplazados un capitulo: no se usan",
             )
         }
         return links.values.toList()
@@ -498,7 +498,7 @@ internal object SoloLatinoPlayer {
             )
 
             type.equals("hls", true) || type.equals("m3u8", true) ||
-                absolute.endsWith(".m3u8") -> listOf(
+                    absolute.endsWith(".m3u8") -> listOf(
                 SoloLatinoLink(label, absolute, SoloLatinoKind.HLS, referer = pageUrl)
             )
 
@@ -746,7 +746,9 @@ internal object SoloLatinoPlayer {
         val languages = list.optJSONObject("langs_s")
         if (languages != null && languages.length() > 0) {
             val result = LinkedHashMap<String, JSONArray>()
-            for (key in languages.keys()) {
+            val keys = languages.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
                 val servers = languages.optJSONArray(key) ?: continue
                 result[key] = servers
             }
